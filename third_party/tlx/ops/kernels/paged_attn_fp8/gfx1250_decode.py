@@ -62,6 +62,8 @@ import triton
 import triton.language as tl
 import triton.language.extra.tlx as tlx
 
+from ..._launch_plan import _buffers, _check_explicit_target, _execute, Launch, LaunchPlan
+
 
 @lru_cache(maxsize=None)
 def _vector_layouts(block_n, dim, num_warps):
@@ -649,10 +651,11 @@ def _merge(PART, LSE, OUT, LEN, HQ: tl.constexpr, D: tl.constexpr, SPLITS: tl.co
             _merge_values(PART, LSE, OUT, row, active_splits, D, SPLITS, BS, BD)
 
 
-def decode(q, k, v, lengths, table, ks, vs, *, q_scale, query_length, causal, window_size, sm_scale, num_splits,
-           variant, out=None, workspace=None, block_n=64, block_m=16, num_warps=4, prefetch_pair=True, split_chunk=0,
-           partition_grid=0, sequence_group=0, split_target=0):
-    """Launch the selected matrix/vector path or an eligible window fast path.
+def _decode_launch_plan(q, k, v, lengths, table, ks, vs, *, q_scale, query_length, causal, window_size, sm_scale,
+                        num_splits, variant, out=None, workspace=None, block_n=64, block_m=16, num_warps=4,
+                        prefetch_pair=True, split_chunk=0, partition_grid=0, sequence_group=0, split_target=0,
+                        target=None):
+    """The launches for the selected matrix/vector path or an eligible window fast path.
 
     The window branches below are specializations of matrix_tdm_flat, not
     independent public variants. Their runtime guards fall back to masked
@@ -665,6 +668,10 @@ def decode(q, k, v, lengths, table, ks, vs, *, q_scale, query_length, causal, wi
     prefetch_pair primes the pipeline with two KV pages in the prologue before
     computation begins for eligible single-token decode configurations.
     """
+    supplied = workspace if isinstance(workspace, (tuple, list)) else ()
+    _check_explicit_target(target, (q, k, v, lengths, table, ks, vs, q_scale, out,
+                                    *(tensor for tensor in supplied if isinstance(tensor, torch.Tensor))),
+                           arch="gfx1250")
     tokens, heads, dim = q.shape
     hkv, page_size = k.shape[1], k.shape[3]
     group = heads // hkv
@@ -678,21 +685,34 @@ def decode(q, k, v, lengths, table, ks, vs, *, q_scale, query_length, causal, wi
             mid = torch.empty(mid_shape, device=q.device, dtype=torch.float32)
             lse = torch.empty(lse_shape, device=q.device, dtype=torch.float32)
         else:
-            mid = lse = out  # constexpr dead pointers, never dereferenced
+            # None, not the output: constexpr branches never dereference these
+            # pointers, and a plan has to name every tensor argument once.
+            mid = lse = None
     else:
         mid, lse = workspace
         if (mid.shape != mid_shape or lse.shape != lse_shape or mid.dtype != torch.float32 or lse.dtype != torch.float32
                 or mid.device != q.device or lse.device != q.device or not mid.is_contiguous()
                 or not lse.is_contiguous()):
             raise ValueError("workspace must be contiguous FP32 partial/LSE tensors for this workload")
+    # The scales in the plan are the per-head ones the kernels read, not a
+    # one-element descale the caller may have supplied. A missing query scale
+    # stays None for the same reason an unsplit workspace does; the kernels
+    # read it only under a constexpr FP8-query branch.
+    common = _buffers(("query", q, "in"), ("key_cache", k, "in"), ("value_cache", v, "in"), ("k_scale", ks, "in"),
+                      ("v_scale", vs, "in"))
+    query_scale = _buffers(("q_scale", q_scale, "in")) if q_scale is not None else ()
+    metadata = _buffers(("block_tables", table, "in"), ("context_lens", lengths, "in"))
+    scratch = _buffers(("partial", mid, "intermediate"), ("lse", lse, "intermediate")) if mid is not None else ()
+    output = _buffers(("out", out, "out"))
+    decode_buffers = (*common, *query_scale, *metadata, *(buffer._replace(role="out") for buffer in scratch), *output)
     strides = (*q.stride(), table.stride(0), *k.stride()[:4], *v.stride()[:4])
     if variant in ("vector", "vector_page"):
         kl, vl = _vector_layouts(block_n, dim, num_warps)
-        _vector_decode[(tokens, heads, num_splits)](q, k, v, ks, vs, q_scale if q_scale is not None else ks, table,
-                                                    lengths, mid, lse, out, *strides, sm_scale, dim, heads, group,
-                                                    query_length, page_size, num_splits, block_n,
-                                                    q.dtype == torch.float8_e4m3fn, causal, window_size, kl, vl,
-                                                    variant == "vector_page", num_warps=num_warps)
+        launch = Launch(
+            kernel=_vector_decode, grid=(tokens, heads, num_splits),
+            args=(q, k, v, ks, vs, q_scale, table, lengths, mid, lse, out, *strides, sm_scale, dim, heads, group,
+                  query_length, page_size, num_splits, block_n, q.dtype == torch.float8_e4m3fn, causal, window_size, kl,
+                  vl, variant == "vector_page"), kwargs=dict(num_warps=num_warps), buffers=decode_buffers)
     else:
         rows = triton.cdiv(query_length * group, block_m)
         fp8_qk = variant != "matrix_precise" and q.dtype == torch.float8_e4m3fn and dim == 64
@@ -705,43 +725,68 @@ def decode(q, k, v, lengths, table, ks, vs, *, q_scale, query_length, causal, wi
                                  and q.dtype == torch.bfloat16 and window_size == 0 and query_length == 1
                                  and visible_bound >= 8192
                                  and ((page_size == 64 and hkv <= 2) or heads == hkv and hkv >= 64))
+        window_buffers = (*common, *metadata, *output)
         if (variant == "matrix_tdm_flat" and query_length == 1 and 0 < window_size <= page_size
                 and (page_size == 128 or dim == 64 and heads == hkv and hkv >= 32) and num_splits == 1
                 and q.dtype == torch.bfloat16):
             # The D128 one-warp fallback benefits from this allocation policy.
-            _small_window_decode[(tokens * rows, hkv, 1)](q, k, v, ks, vs, table, lengths, out, sm_scale, *q.stride(),
-                                                          table.stride(0), dim, heads, group, page_size, k.shape[0],
-                                                          block_m, rows, kload, vload, window_size, num_warps=num_warps,
-                                                          matrix_instr_nonkdim=16, reverse_local_assignment=dim == 128
-                                                          and num_warps == 1)
+            launch = Launch(
+                kernel=_small_window_decode, grid=(tokens * rows, hkv, 1),
+                args=(q, k, v, ks, vs, table, lengths, out, sm_scale, *q.stride(), table.stride(0), dim, heads, group,
+                      page_size, k.shape[0], block_m, rows, kload, vload, window_size),
+                kwargs=dict(num_warps=num_warps, matrix_instr_nonkdim=16, reverse_local_assignment=dim == 128
+                            and num_warps == 1), buffers=window_buffers)
         elif (variant == "matrix_tdm_flat" and query_length == 1 and window_size == 128 and page_size == 64
               and dim == 128 and num_splits == 1 and num_warps == 1 and q.dtype == torch.bfloat16):
-            _window_decode[(tokens * rows, hkv, 1)](q, k, v, ks, vs, table, lengths, out, sm_scale, *q.stride(),
-                                                    table.stride(0), dim, heads, group, page_size, k.shape[0], block_m,
-                                                    rows, kload, vload, num_warps=1, matrix_instr_nonkdim=16)
+            launch = Launch(
+                kernel=_window_decode, grid=(tokens * rows, hkv, 1),
+                args=(q, k, v, ks, vs, table, lengths, out, sm_scale, *q.stride(), table.stride(0), dim, heads, group,
+                      page_size, k.shape[0], block_m, rows, kload, vload),
+                kwargs=dict(num_warps=1, matrix_instr_nonkdim=16), buffers=window_buffers)
         elif partition_grid:
-            _batched_decode[(partition_grid, triton.cdiv(tokens, sequence_group))](
-                q, k, v, ks, vs, q_scale if q_scale is not None else ks, table, lengths, mid, lse, out, *q.stride(),
-                table.stride(0), sm_scale, dim, heads, group, tokens, page_size, num_splits, block_m, k.shape[0], kload,
-                vload, q.dtype == torch.float8_e4m3fn, fp8_qk, prefetch_pair_enabled, split_chunk, partition_grid,
-                sequence_group, split_target, num_warps=num_warps, matrix_instr_nonkdim=16)
+            launch = Launch(
+                kernel=_batched_decode, grid=(partition_grid, triton.cdiv(tokens, sequence_group)),
+                args=(q, k, v, ks, vs, q_scale, table, lengths, mid, lse, out, *q.stride(), table.stride(0), sm_scale,
+                      dim, heads, group, tokens, page_size, num_splits, block_m, k.shape[0], kload, vload,
+                      q.dtype == torch.float8_e4m3fn, fp8_qk, prefetch_pair_enabled, split_chunk, partition_grid,
+                      sequence_group, split_target), kwargs=dict(num_warps=num_warps,
+                                                                 matrix_instr_nonkdim=16), buffers=decode_buffers)
         else:
-            _matrix_decode[(tokens // query_length * rows, hkv, num_splits)](
-                q, k, v, ks, vs, q_scale if q_scale is not None else ks, table, lengths, mid, lse, out, *strides,
-                sm_scale, dim, heads, group, query_length, page_size, num_splits, block_m, block_n,
-                q.dtype == torch.float8_e4m3fn, causal, window_size, rows, fp8_qk,
-                variant == "matrix_precise", variant == "matrix_tdm_flat", k.shape[0], kload, vload, single_tile,
-                prefetch_pair_enabled, split_chunk, num_warps=num_warps, matrix_instr_nonkdim=16)
+            launch = Launch(
+                kernel=_matrix_decode, grid=(tokens // query_length * rows, hkv, num_splits),
+                args=(q, k, v, ks, vs, q_scale, table, lengths, mid, lse, out, *strides, sm_scale, dim, heads, group,
+                      query_length, page_size, num_splits, block_m, block_n, q.dtype == torch.float8_e4m3fn, causal,
+                      window_size, rows, fp8_qk, variant == "matrix_precise", variant == "matrix_tdm_flat", k.shape[0],
+                      kload, vload, single_tile, prefetch_pair_enabled, split_chunk),
+                kwargs=dict(num_warps=num_warps, matrix_instr_nonkdim=16), buffers=decode_buffers)
+    launches = [launch]
     if num_splits > 1:
         # Dimension tiles spread sparse merges across more CUs. D64 needs
         # enough partitions to amortize the extra workgroup setup.
         merge_d = 32 if (tokens * heads <= 32 and q.dtype == torch.bfloat16 and num_splits >= 16 and
                          (dim == 128 or dim == 64 and query_length == 1 and group > 1 and num_splits >= 128)) else dim
-        _merge[(tokens * heads, triton.cdiv(dim, merge_d))](
-            mid, lse, out, lengths, heads, dim, num_splits, triton.next_power_of_2(num_splits), merge_d, split_chunk,
-            tokens, sequence_group, hkv * triton.cdiv(group, 16), split_target,
-            num_warps=(1 if num_splits * merge_d <= 8192 else 4 if num_splits * merge_d <= 32768 else 8))
-    return out
+        launches.append(
+            Launch(
+                kernel=_merge, grid=(tokens * heads, triton.cdiv(dim, merge_d)),
+                args=(mid, lse, out, lengths, heads, dim, num_splits, triton.next_power_of_2(num_splits), merge_d,
+                      split_chunk, tokens, sequence_group, hkv * triton.cdiv(group, 16), split_target),
+                kwargs=dict(num_warps=(1 if num_splits * merge_d <= 8192 else 4 if num_splits *
+                                       merge_d <= 32768 else 8)), buffers=_buffers(
+                                           ("partial", mid, "in"), ("lse", lse, "in"), ("out", out, "out"),
+                                           ("context_lens", lengths, "in"))))
+    return LaunchPlan(tuple(launches), out, (*common, *query_scale, *metadata, *scratch, *output))
+
+
+def decode(q, k, v, lengths, table, ks, vs, *, q_scale, query_length, causal, window_size, sm_scale, num_splits,
+           variant, out=None, workspace=None, block_n=64, block_m=16, num_warps=4, prefetch_pair=True, split_chunk=0,
+           partition_grid=0, sequence_group=0, split_target=0):
+    plan = _decode_launch_plan(q, k, v, lengths, table, ks, vs, q_scale=q_scale, query_length=query_length,
+                               causal=causal, window_size=window_size, sm_scale=sm_scale, num_splits=num_splits,
+                               variant=variant, out=out, workspace=workspace, block_n=block_n, block_m=block_m,
+                               num_warps=num_warps, prefetch_pair=prefetch_pair, split_chunk=split_chunk,
+                               partition_grid=partition_grid, sequence_group=sequence_group, split_target=split_target)
+    _execute(plan)
+    return plan.outputs
 
 
 def _select_decode_config(q, key_cache, *, max_context_len, query_length=1, window_size=0, num_splits=None):
@@ -849,14 +894,27 @@ def _select_decode_config(q, key_cache, *, max_context_len, query_length=1, wind
     return cfg
 
 
+def _paged_attention_decode_fp8_launch_plan(query, key_cache, value_cache, context_lens, block_tables, k_scale, v_scale,
+                                            *, max_context_len, q_scale=None, query_length=1, causal=True,
+                                            sliding_window=0, sm_scale=None, num_splits=None, out=None, workspace=None,
+                                            target=None):
+    config = _select_decode_config(query, key_cache, max_context_len=max_context_len, query_length=query_length,
+                                   window_size=sliding_window, num_splits=num_splits)
+    return _decode_launch_plan(query, key_cache, value_cache, context_lens, block_tables, k_scale, v_scale,
+                               q_scale=q_scale, query_length=query_length, causal=causal, window_size=sliding_window,
+                               sm_scale=sm_scale, out=out, workspace=workspace, target=target, **config)
+
+
 def paged_attention_decode_fp8(query, key_cache, value_cache, context_lens, block_tables, k_scale, v_scale, *,
                                max_context_len, q_scale=None, query_length=1, causal=True, sliding_window=0,
                                sm_scale=None, num_splits=None, out=None, workspace=None):
-    config = _select_decode_config(query, key_cache, max_context_len=max_context_len, query_length=query_length,
-                                   window_size=sliding_window, num_splits=num_splits)
-    return decode(query, key_cache, value_cache, context_lens, block_tables, k_scale, v_scale, q_scale=q_scale,
-                  query_length=query_length, causal=causal, window_size=sliding_window, sm_scale=sm_scale, out=out,
-                  workspace=workspace, **config)
+    plan = _paged_attention_decode_fp8_launch_plan(query, key_cache, value_cache, context_lens, block_tables, k_scale,
+                                                   v_scale, max_context_len=max_context_len, q_scale=q_scale,
+                                                   query_length=query_length, causal=causal,
+                                                   sliding_window=sliding_window, sm_scale=sm_scale,
+                                                   num_splits=num_splits, out=out, workspace=workspace)
+    _execute(plan)
+    return plan.outputs
 
 
 def paged_attention_decode_fp8_workspace(query, key_cache, value_cache, block_tables, *, max_context_len,
@@ -876,19 +934,32 @@ def _per_head(scale, heads):
     return scale.reshape(1).expand(heads).contiguous() if scale.numel() == 1 else scale
 
 
-def paged_attention_decode(query, key_cache, value_cache, context_lens, block_tables, sm_scale, query_length,
-                           sliding_window, max_context_len, out, workspace, kv_layout, k_descale=None, v_descale=None,
-                           q_descale=None, causal=True, num_splits=None):
+def _paged_attention_decode_launch_plan(query, key_cache, value_cache, context_lens, block_tables, sm_scale,
+                                        query_length, sliding_window, max_context_len, out, workspace, kv_layout,
+                                        k_descale=None, v_descale=None, q_descale=None, causal=True, num_splits=None,
+                                        target=None):
     """``tlx.ops.paged_attention_decode`` on gfx1250: packed 5-D FP8 K/V (the catalog admits nothing else here)."""
     if max_context_len is None:
         raise ValueError("packed FP8 decode needs max_context_len")
     kv_heads, q_heads = key_cache.shape[1], query.shape[1]
     q_scale = None if q_descale is None else _per_head(q_descale, q_heads)
-    return paged_attention_decode_fp8(query, key_cache, value_cache, context_lens, block_tables,
-                                      _per_head(k_descale, kv_heads), _per_head(v_descale, kv_heads),
-                                      max_context_len=max_context_len, q_scale=q_scale, query_length=query_length,
-                                      causal=causal, sliding_window=sliding_window, sm_scale=sm_scale,
-                                      num_splits=num_splits, out=out, workspace=workspace)
+    return _paged_attention_decode_fp8_launch_plan(query, key_cache, value_cache, context_lens, block_tables,
+                                                   _per_head(k_descale, kv_heads), _per_head(v_descale, kv_heads),
+                                                   max_context_len=max_context_len, q_scale=q_scale,
+                                                   query_length=query_length, causal=causal,
+                                                   sliding_window=sliding_window, sm_scale=sm_scale,
+                                                   num_splits=num_splits, out=out, workspace=workspace, target=target)
+
+
+def paged_attention_decode(query, key_cache, value_cache, context_lens, block_tables, sm_scale, query_length,
+                           sliding_window, max_context_len, out, workspace, kv_layout, k_descale=None, v_descale=None,
+                           q_descale=None, causal=True, num_splits=None):
+    plan = _paged_attention_decode_launch_plan(query, key_cache, value_cache, context_lens, block_tables, sm_scale,
+                                               query_length, sliding_window, max_context_len, out, workspace, kv_layout,
+                                               k_descale=k_descale, v_descale=v_descale, q_descale=q_descale,
+                                               causal=causal, num_splits=num_splits)
+    _execute(plan)
+    return plan.outputs
 
 
 def paged_attention_decode_workspace(query, key_cache, value_cache, block_tables, query_length, sliding_window,

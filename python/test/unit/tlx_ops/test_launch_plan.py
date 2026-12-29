@@ -15,7 +15,7 @@ import torch
 from triton.language.extra.tlx.hw.target import explicit_target, target_for_device
 from triton.tlx.ops import _catalog, InvalidInput, UnsupportedOp
 from triton.tlx.ops import (_flash_attn_launch_plan, _flash_attn_mxfp8_launch_plan, _grouped_gemm_launch_plan,
-                            _mm_mxfp_launch_plan)
+                            _mm_mxfp_launch_plan, _paged_attention_decode_launch_plan)
 from triton.tlx.ops._catalog import impl_for
 from triton.tlx.ops.kernels.flash_attn.gfx1250 import _attn_fwd_tdm_pipelined_launch_plan
 from triton.tlx.ops.kernels.flash_attn_mxfp8 import gfx1250 as mxfp8
@@ -86,6 +86,30 @@ def _grouped():
     group_a = [torch.empty((m, 256), dtype=torch.float16) for m in (256, 512)]
     group_b = [torch.empty((256, 256), dtype=torch.float16).T for _ in group_a]
     return group_a, group_b
+
+
+def _paged_bf16(lengths, query_length=1, *, packed=False, kv_heads=2):
+    pages = max(1, (max(lengths) + 63) // 64)
+    blocks = len(lengths) * pages + 3
+    cache = (blocks, kv_heads, 8, 64, 8) if packed else (blocks, kv_heads, 64, 64)
+    table = torch.arange(len(lengths) * pages, dtype=torch.int32).reshape(len(lengths), pages)
+    return (torch.empty((len(lengths) * query_length, kv_heads * 8, 64),
+                        dtype=torch.bfloat16), torch.empty(cache, dtype=torch.bfloat16),
+            torch.empty(cache, dtype=torch.bfloat16), torch.tensor(lengths, dtype=torch.int32), table)
+
+
+def _paged_fp8(lengths, query_length=1, *, q_heads=16, kv_heads=2, dim=64, page=64, fp8_query=False):
+    pages = max(1, (max(lengths) + page - 1) // page)
+    blocks = len(lengths) * pages + 3
+    table = torch.arange(len(lengths) * pages, dtype=torch.int32).reshape(len(lengths), pages)
+    query = torch.empty((len(lengths) * query_length, q_heads, dim),
+                        dtype=torch.float8_e4m3fn if fp8_query else torch.bfloat16)
+    caches = (torch.empty((blocks, kv_heads, dim // 16, page, 16), dtype=torch.float8_e4m3fn),
+              torch.empty((blocks, kv_heads, page // 16, dim, 16), dtype=torch.float8_e4m3fn))
+    scales = dict(k_descale=torch.ones(kv_heads), v_descale=torch.ones(kv_heads))
+    if fp8_query:
+        scales["q_descale"] = torch.ones(q_heads)
+    return (query, *caches, torch.tensor(lengths, dtype=torch.int32), table), scales
 
 
 class ExplicitTargetTest(unittest.TestCase):
@@ -206,6 +230,74 @@ class LaunchPlanTest(unittest.TestCase):
         self.assertIsNot(plans[0].launches[1].kwargs["Sched"], plans[1].launches[1].kwargs["Sched"])
         self.assertEqual(mxfp8._NUM_CUS, {})
 
+    def test_paged_attention_decode_bf16(self):
+        inputs = _paged_bf16([0, 1, 63, 64, 65, 129, 8193], 7, packed=True)
+        plan = _paged_attention_decode_launch_plan(*inputs, query_length=7, target=TARGET)
+        partition, reduce = plan.launches
+        self.assertEqual([launch.kernel.__name__ for launch in plan.launches], ["_partition", "_reduce"])
+        self.assertEqual(
+            [buffer.name for buffer in plan.buffers],
+            ["query", "key_cache", "value_cache", "block_tables", "context_lens", "partial", "stats", "out"])
+        scratch = [buffer for buffer in plan.buffers if buffer.role == "intermediate"]
+        self.assertEqual([buffer.name for buffer in scratch], ["partial", "stats"])
+        for buffer in scratch:
+            self.assertTrue(any(buffer.tensor is arg for arg in partition.args))
+            self.assertTrue(any(buffer.tensor is arg for arg in reduce.args))
+        self.assertIs(plan.outputs, partition.args[7])
+        # The workspace the plan allocated is the one a caller may supply back.
+        supplied = _paged_attention_decode_launch_plan(*inputs, query_length=7, out=plan.outputs,
+                                                       workspace=tuple(buffer.tensor for buffer in scratch),
+                                                       target=TARGET)
+        self.assertIs(supplied.launches[0].args[5], scratch[0].tensor)
+        # An unsplit plan launches the partition alone, with no workspace.
+        unsplit = _paged_attention_decode_launch_plan(*_paged_bf16([0, 1, 63]), target=TARGET)
+        (launch, ) = unsplit.launches
+        self.assertEqual(launch.args[5:7], (None, None))
+        self.assertEqual([buffer.role for buffer in unsplit.buffers], ["in"] * 5 + ["out"])
+        # The public wrapper's own validation and the catalog still apply.
+        with self.assertRaises(InvalidInput):
+            _paged_attention_decode_launch_plan(*inputs, query_length=7, target=TARGET, space="full")
+        with self.assertRaises(InvalidInput):
+            _paged_attention_decode_launch_plan(
+                *(tensor.half() if tensor.is_floating_point() else tensor for tensor in inputs), query_length=7,
+                target=TARGET)
+        return plan
+
+    def test_paged_attention_decode_packed_fp8(self):
+        inputs, scales = _paged_fp8([2304] * 8)
+        batched = _paged_attention_decode_launch_plan(*inputs, max_context_len=2304, target=TARGET, **scales)
+        self.assertEqual([launch.kernel.__name__ for launch in batched.launches], ["_batched_decode", "_merge"])
+        # No query scale for a BF16 query, and the merge reads the workspace
+        # the decode launch wrote.
+        self.assertIsNone(batched.launches[0].args[5])
+        scratch = [buffer for buffer in batched.buffers if buffer.role == "intermediate"]
+        self.assertEqual([buffer.name for buffer in scratch], ["partial", "lse"])
+        for buffer in scratch:
+            self.assertTrue(all(any(buffer.tensor is arg for arg in launch.args) for launch in batched.launches))
+        branches = {
+            "_vector_decode": (_paged_fp8([0, 1, 31, 97], q_heads=4, kv_heads=4, dim=128,
+                                          page=32), dict(max_context_len=97, num_splits=8)),
+            "_small_window_decode": (_paged_fp8([2305], q_heads=32,
+                                                kv_heads=32), dict(max_context_len=2305, sliding_window=64)),
+            "_window_decode": (_paged_fp8([2305], dim=128), dict(max_context_len=2305, sliding_window=128)),
+        }
+        for name, ((inputs, scales), kwargs) in branches.items():
+            with self.subTest(kernel=name):
+                plan = _paged_attention_decode_launch_plan(*inputs, target=TARGET, **scales, **kwargs)
+                self.assertEqual(plan.launches[0].kernel.__name__, name)
+        # An unsplit FP8 query keeps its scale, and no dead workspace pointer.
+        inputs, scales = _paged_fp8([2304], fp8_query=True)
+        scales["k_descale"] = torch.ones(1)
+        unsplit = _paged_attention_decode_launch_plan(*inputs, max_context_len=2304, num_splits=1, target=TARGET,
+                                                      **scales)
+        (launch, ) = unsplit.launches
+        self.assertEqual(launch.kernel.__name__, "_matrix_decode")
+        self.assertEqual(launch.args[8:10], (None, None))
+        # The plan carries the per-head scale the kernel reads.
+        self.assertEqual(tuple(launch.args[3].shape), (2, ))
+        self.assertIn("q_scale", [buffer.name for buffer in unsplit.buffers])
+        return batched, unsplit
+
     def test_refusals(self):
         q, k, v = _attention()
         meta = tuple(tensor.to("meta") for tensor in (q, k, v))
@@ -219,6 +311,23 @@ class LaunchPlanTest(unittest.TestCase):
         with self.assertRaises(InvalidInput):
             _attn_fwd_tdm_pipelined_launch_plan(q, k, v, 0.1, target=gfx950)
 
+    def _assert_plans_compile(self, plans):
+        for name, plan in plans.items():
+            for index, launch in enumerate(plan.launches):
+                with self.subTest(plan=name, launch=index):
+                    compiled = _compile(launch)
+                    self.assertEqual(compiled.metadata.target.arch, "gfx1250")
+                    self.assertIn("amdgpu_kernel", compiled.asm["llir"])
+
+    # Paged decode compiles in its own tests: the shared compile test is
+    # already close to the test timeout without another op's kernels.
+    def test_paged_bf16_plan_compiles_for_gfx1250(self):
+        self._assert_plans_compile({"paged_attention_decode": self.test_paged_attention_decode_bf16()})
+
+    def test_paged_fp8_plans_compile_for_gfx1250(self):
+        batched, unsplit = self.test_paged_attention_decode_packed_fp8()
+        self._assert_plans_compile({"batched": batched, "unsplit": unsplit})
+
     def test_plans_compile_for_gfx1250(self):
         plans = {
             "mm_mxfp": self.test_mm_mxfp(),
@@ -226,12 +335,7 @@ class LaunchPlanTest(unittest.TestCase):
             "flash_attn": self.test_flash_attn_and_tutorial_launcher()[0],
             "flash_attn_mxfp8": self.test_flash_attn_mxfp8_two_launches(),
         }
-        for name, plan in plans.items():
-            for index, launch in enumerate(plan.launches):
-                with self.subTest(plan=name, launch=index):
-                    compiled = _compile(launch)
-                    self.assertEqual(compiled.metadata.target.arch, "gfx1250")
-                    self.assertIn("amdgpu_kernel", compiled.asm["llir"])
+        self._assert_plans_compile(plans)
 
 
 class TutorialLaunchPlanTest(unittest.TestCase):

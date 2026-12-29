@@ -1149,6 +1149,7 @@ CATALOG: tuple[OpSpec, ...] = (
         arch="gfx1250",
         variant="bf16_or_packed_fp8_wmma_tdm",
         impl="triton.tlx.ops.kernels.paged_attn.gfx1250_decode:paged_attention_decode",
+        launch_plan_impl="triton.tlx.ops.kernels.paged_attn.gfx1250_decode:_paged_attention_decode_launch_plan",
         dtypes=_BF16,
         invariant_vocab=_VARLEN_DIMS,
         accepts=_paged_decode_gfx1250_accepts,
