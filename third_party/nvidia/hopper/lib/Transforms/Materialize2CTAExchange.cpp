@@ -37,17 +37,6 @@ findDestinationStore(ttng::TwoCTAPeerGatherOp gather) {
   return destination;
 }
 
-static FailureOr<ttng::ArriveBarrierOp>
-findDestinationFullArrival(ttg::LocalStoreOp store) {
-  for (Operation *op = store->getNextNode(); op; op = op->getNextNode()) {
-    if (auto arrive = dyn_cast<ttng::ArriveBarrierOp>(op))
-      return arrive;
-    if (op->hasTrait<OpTrait::IsTerminator>())
-      break;
-  }
-  return failure();
-}
-
 static Value unwrapWarpSpecializeCapture(Value value) {
   while (auto blockArg = dyn_cast<BlockArgument>(value)) {
     Operation *parentOp = blockArg.getOwner()->getParentOp();
@@ -61,11 +50,78 @@ static Value unwrapWarpSpecializeCapture(Value value) {
   return value;
 }
 
-static LogicalResult addExpectedArrival(Value barrier) {
-  Value base = barrier;
-  while (auto index = base.getDefiningOp<ttg::MemDescIndexOp>())
-    base = unwrapWarpSpecializeCapture(index.getSrc());
-  base = unwrapWarpSpecializeCapture(base);
+static Value getMemDescBase(Value value) {
+  while (true) {
+    value = unwrapWarpSpecializeCapture(value);
+    if (auto index = value.getDefiningOp<ttg::MemDescIndexOp>()) {
+      value = index.getSrc();
+      continue;
+    }
+    if (auto subview = value.getDefiningOp<ttg::MemDescSubsliceOp>()) {
+      value = subview.getSrc();
+      continue;
+    }
+    return value;
+  }
+}
+
+// The full barrier of the channel `store` fills: the one every consumer
+// partition waits on after taking its view of the buffer. Null when a consumer
+// has no such wait or two consumers disagree.
+static Value findChannelFullBarrier(ttg::LocalStoreOp store) {
+  auto ws = store->getParentOfType<ttg::WarpSpecializeOp>();
+  if (!ws)
+    return {};
+  Value buffer = getMemDescBase(store.getDst());
+  Value fullBarrier;
+  bool consistent = true;
+  SmallVector<Region *> partitions(ws.getPartitionRegions());
+  partitions.push_back(&ws.getDefaultRegion());
+  for (Region *partition : partitions) {
+    if (partition->isAncestor(store->getParentRegion()))
+      continue;
+    partition->walk([&](ttg::MemDescIndexOp view) {
+      if (getMemDescBase(view.getResult()) != buffer)
+        return;
+      Operation *op = view->getNextNode();
+      while (op && !isa<ttng::WaitBarrierOp>(op))
+        op = op->getNextNode();
+      Value barrier =
+          op ? getMemDescBase(cast<ttng::WaitBarrierOp>(op).getAlloc())
+             : Value();
+      consistent &= barrier && (!fullBarrier || fullBarrier == barrier);
+      fullBarrier = barrier;
+    });
+  }
+  return consistent ? fullBarrier : Value();
+}
+
+// The arrival that publishes `store` to its consumers. Fails unless exactly one
+// single-count arrival on the channel's full barrier follows in the block.
+static FailureOr<ttng::ArriveBarrierOp>
+findDestinationFullArrival(ttg::LocalStoreOp store) {
+  Value fullBarrier = findChannelFullBarrier(store);
+  if (!fullBarrier)
+    return failure();
+  ttng::ArriveBarrierOp arrival;
+  for (Operation *op = store->getNextNode(); op; op = op->getNextNode()) {
+    auto arrive = dyn_cast<ttng::ArriveBarrierOp>(op);
+    if (!arrive || getMemDescBase(arrive.getAlloc()) != fullBarrier)
+      continue;
+    if (arrival)
+      return failure();
+    arrival = arrive;
+  }
+  if (!arrival || arrival.getCount() != 1)
+    return failure();
+  return arrival;
+}
+
+// Raises the barrier's initial count from 1 to 2. `extended` holds the
+// initializers already raised for another gather on the same barrier.
+static LogicalResult
+addExpectedArrival(Value barrier, DenseSet<ttng::InitBarrierOp> &extended) {
+  Value base = getMemDescBase(barrier);
 
   ttng::InitBarrierOp initializer;
   for (Operation *user : base.getUsers()) {
@@ -82,8 +138,11 @@ static LogicalResult addExpectedArrival(Value barrier) {
   }
   if (!initializer)
     return failure();
-  if (initializer.getCount() > 2)
+  if (extended.contains(initializer))
+    return success();
+  if (initializer.getCount() != 1)
     return failure();
+  extended.insert(initializer);
   initializer->setAttr(
       "count", IntegerAttr::get(initializer.getCountAttr().getType(), 2));
   return success();
@@ -136,7 +195,9 @@ static std::pair<Value, Value> splitTensor(OpBuilder &builder, Location loc,
   return {split.getOutLHS(), split.getOutRHS()};
 }
 
-static LogicalResult materializeGather(ttng::TwoCTAPeerGatherOp gather) {
+static LogicalResult
+materializeGather(ttng::TwoCTAPeerGatherOp gather,
+                  DenseSet<ttng::InitBarrierOp> &extended) {
   auto destinationStore = findDestinationStore(gather);
   if (failed(destinationStore))
     return gather.emitError(
@@ -144,7 +205,8 @@ static LogicalResult materializeGather(ttng::TwoCTAPeerGatherOp gather) {
   auto destinationFullArrival = findDestinationFullArrival(*destinationStore);
   if (failed(destinationFullArrival))
     return gather.emitError(
-        "expected an AutoWS full-barrier arrival after the gather store");
+        "expected exactly one single-count arrival on the full barrier the "
+        "gather's consumers wait on");
 
   Value source = gather.getSrc();
   unsigned splitDim = gather.getSplitDim();
@@ -187,7 +249,7 @@ static LogicalResult materializeGather(ttng::TwoCTAPeerGatherOp gather) {
       sourceType.getElementTypeBitWidth() / 8;
   Value predTrue = arith::ConstantIntOp::create(builder, loc, 1, 1);
   Value fullBarrier = (*destinationFullArrival).getAlloc();
-  if (failed(addExpectedArrival(fullBarrier)))
+  if (failed(addExpectedArrival(fullBarrier, extended)))
     return gather.emitError(
         "could not update the AutoWS full-barrier arrival count");
   Operation *fullBarrierDef = fullBarrier.getDefiningOp();
@@ -236,8 +298,25 @@ public:
     SmallVector<ttng::TwoCTAPeerGatherOp> gathers;
     getOperation().walk(
         [&](ttng::TwoCTAPeerGatherOp gather) { gathers.push_back(gather); });
+    if (gathers.empty())
+      return;
+
+    // The lowering uses cluster ranks 0 and 1 as the pair, so the cluster must
+    // hold exactly one pair.
+    int clusterSize = 1;
+    for (int dim : ttg::TritonGPUDialect::getClusterDims(getOperation()))
+      clusterSize *= dim;
+    if (clusterSize != 2) {
+      gathers.front().emitError("two-CTA peer gather requires a cluster of "
+                                "exactly two CTAs, got ")
+          << clusterSize;
+      signalPassFailure();
+      return;
+    }
+
+    DenseSet<ttng::InitBarrierOp> extended;
     for (auto gather : gathers) {
-      if (failed(materializeGather(gather))) {
+      if (failed(materializeGather(gather, extended))) {
         signalPassFailure();
         return;
       }
