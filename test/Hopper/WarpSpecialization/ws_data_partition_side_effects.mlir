@@ -94,3 +94,51 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+// Loads are regrouped after partitioning, but not past a store to the memory
+// they read, and not past an atomic.
+
+// CHECK-LABEL: @reload_after_store
+// CHECK-NOT: tt.load
+// CHECK: tt.store %{{.*}}, %{{.*}} : !tt.ptr<i32>
+// CHECK: tt.load %{{.*}} : !tt.ptr<i32>
+// CHECK: tt.atomic_rmw
+// CHECK: tt.load %{{.*}} : !tt.ptr<f16>
+// CHECK: tt.return
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [2, 2], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [1, 0]}>
+#mma = #ttg.nvidia_mma<{versionMajor = 3, versionMinor = 0, warpsPerCTA = [4, 1], instrShape = [16, 256, 16]}>
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#smem = #ttg.shared_memory
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @reload_after_store(
+      %desc_a_multi: !tt.tensordesc<128x64xf16>,
+      %desc_b_multi: !tt.tensordesc<64x256xf16>,
+      %desc_a_single: !tt.tensordesc<128x64xf16>,
+      %desc_b_single: !tt.tensordesc<64x256xf16>,
+      %out_multi: !tt.ptr<f16>,
+      %out_single: !tt.ptr<f16>, %flag: !tt.ptr<i32>) {
+    %c0_i32 = arith.constant {async_task_id = array<i32: 0, 1, 2>} 0 : i32
+    %acc_multi = arith.constant {async_task_id = array<i32: 1, 2>} dense<0.000000e+00> : tensor<128x256xf32, #mma>
+
+    %a_multi = tt.descriptor_load %desc_a_multi[%c0_i32, %c0_i32] {async_task_id = array<i32: 0>} : !tt.tensordesc<128x64xf16> -> tensor<128x64xf16, #blocked>
+    %a_multi_smem = ttg.local_alloc %a_multi {async_task_id = array<i32: 1, 2>} : (tensor<128x64xf16, #blocked>) -> !ttg.memdesc<128x64xf16, #shared, #smem>
+    %b_multi = tt.descriptor_load %desc_b_multi[%c0_i32, %c0_i32] {async_task_id = array<i32: 0>} : !tt.tensordesc<64x256xf16> -> tensor<64x256xf16, #blocked1>
+    %b_multi_smem = ttg.local_alloc %b_multi {async_task_id = array<i32: 1, 2>} : (tensor<64x256xf16, #blocked1>) -> !ttg.memdesc<64x256xf16, #shared, #smem>
+    %dot_multi = ttng.warp_group_dot %a_multi_smem, %b_multi_smem, %acc_multi {async_task_id = array<i32: 1, 2>, inputPrecision = 0 : i32} : !ttg.memdesc<128x64xf16, #shared, #smem> * !ttg.memdesc<64x256xf16, #shared, #smem> -> tensor<128x256xf32, #mma>
+    %multi_f16 = arith.truncf %dot_multi {async_task_id = array<i32: 1, 2>} : tensor<128x256xf32, #mma> to tensor<128x256xf16, #mma>
+    %multi_out = ttg.convert_layout %multi_f16 {async_task_id = array<i32: 1, 2>} : tensor<128x256xf16, #mma> -> tensor<128x256xf16, #blocked1>
+    %multi_ptr = tt.splat %out_multi {async_task_id = array<i32: 1, 2>} : !tt.ptr<f16> -> tensor<128x256x!tt.ptr<f16>, #blocked1>
+    tt.store %multi_ptr, %multi_out {async_task_id = array<i32: 1, 2>} : tensor<128x256x!tt.ptr<f16>, #blocked1>
+
+    tt.store %flag, %c0_i32 {async_task_id = array<i32: 1>} : !tt.ptr<i32>
+    %stored = tt.load %flag {async_task_id = array<i32: 1>} : !tt.ptr<i32>
+    %old = tt.atomic_rmw add, acq_rel, gpu, %flag, %stored {async_task_id = array<i32: 1>} : (!tt.ptr<i32>, i32) -> i32
+    %guarded = tt.load %out_single {async_task_id = array<i32: 1>} : !tt.ptr<f16>
+    tt.store %out_single, %guarded {async_task_id = array<i32: 1>} : !tt.ptr<f16>
+    tt.return
+  }
+}
