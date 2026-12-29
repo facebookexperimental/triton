@@ -57,7 +57,10 @@ Before `PartitionSchedulingMeta`, the Meta WS backend runs
 `nvgpu-sink-broadcast` to move `tt.broadcast` producer chains next to their
 elementwise users. This keeps broadcasts and their value materialization, such
 as a descriptor load followed by an extend, associated with their use after
-other operands, such as TMEM loads, have been prepared.
+other operands, such as TMEM loads, have been prepared. A pointer `tt.load`
+whose result holds at most four distinct values per thread (for example a
+`[BLOCK_M, 1]` per-row statistic) is left in place, so it is issued before the
+accumulator wait; only the cast/broadcast chain above it moves.
 
 After physical AutoWS lowering, `triton-nvidia-interleave-tmem` chooses TMEM
 load locations for latency and register liveness. The immediately following
@@ -77,6 +80,10 @@ not disable early TMA store lowering.
 when AutoWS assigns registers to non-tensor and tensor partitions. If either
 knob is provided from the Python frontend, its value must be divisible by 8 so
 the emitted register allocation matches the backend warp-group granularity.
+
+How these knobs and the `maxnreg` compile option turn into per-partition
+`setmaxnreg` values, and when that allocation silently does not happen, is
+described in [Register Budgets](RegisterBudgets.md).
 
 ## Persistent loops (`scf.for` and `scf.while`)
 
@@ -99,13 +106,16 @@ recognizes the `scf.while` outer loop (same doc).
 | `WarpSpecialization.cpp` | `NVGPUWarpSpecialization` | Top-level pipeline orchestration |
 | `SinkBroadcast.cpp` | `nvgpu-sink-broadcast` | Pre-partition peephole that sinks `tt.broadcast` producer chains to elementwise users |
 | `PartitionSchedulingMeta.cpp` | `nvgpu-partition-scheduling-meta` | Partition scheduling for Blackwell (assigns `ttg.partition` attributes), including ordered-subset-carry `scf.while`. See [PartitionSchedulingMeta.md](PartitionSchedulingMeta.md); downstream dynamic/CLC validation is tracked in [WarpSpecializeWhileLoops.md](WarpSpecializeWhileLoops.md) |
+| `../../Analyze2CTADependencies.cpp` | `nvgpu-analyze-2cta-dependencies` | Classifies dependent 2-CTA MMA operand chains as collective contractions or peer gathers before AutoWS; see [AutoWS2CTABackwardPlan.md](AutoWS2CTABackwardPlan.md) |
+| `../../Plan2CTAExchange.cpp` | `nvgpu-plan-2cta-exchange` | Inserts an abstract peer-gather SSA dependency before AutoWS scheduling and memory planning |
+| `../../Materialize2CTAExchange.cpp` | `nvgpu-materialize-2cta-exchange` | Lowers planned peer gathers after pipelining to local stores and async peer stores completed on the existing AutoWS full barrier |
 | (frontend) | `tl.range` / `tl.condition` → `tt.*` loop attrs | The user-facing AutoWS/pipelining annotations, their IR attributes and consumers, and what works on `scf.while` today: [AutoWSAnnotations.md](AutoWSAnnotations.md) |
 | `WSTaskPartition.cpp` | `doTaskPartition` | Assigns `async_task_id` to anchor ops (loads, dots, stores) — Hopper only |
 | `TaskIdPropagation.cpp` | — | `TaskIdBackwardPropagation` sparse dataflow analysis |
 | `WSTaskIdPropagate.cpp` | `doTaskIdPropagate` | Runs analysis and materializes task IDs |
 | `WSAtomicBroadcast.cpp` | `doDynamicTileBroadcast` | Cross-partition run-once "claim next tile" support: run a dynamic-persistent tile-id producer once and broadcast it, for both a `tt.atomic_rmw` counter and a CLC tile-scheduler fetch (`ttng.clc_read`) — or gracefully reject unsupported shapes. See [CrossPartitionAtomicSupport.md](CrossPartitionAtomicSupport.md) |
 | `WSDataPartition.cpp` | `doDataPartition` / `nvgpu-ws-data-partition` | Splits ops along M/N dimensions across warp groups |
-| `PingPong.cpp` | `doPingPongPrep` / `doPingPongSync` | Named barrier insertion for ping-pong scheduling |
+| `PingPong.cpp` | `doPingPongPrep` / `doPingPongSync` | mbarrier-pair insertion for ping-pong scheduling |
 | `WSCodePartition.cpp` | `doBufferAllocation` | Channel discovery and SMEM/TMEM allocation hoisting (pre-pass) |
 | `WSBuffer.cpp` | `appendAccumCntsForOps` | Accumulation counter infrastructure for multi-buffer indexing |
 | `WSMemoryPlanner.cpp` | `doMemoryPlanner` | Plans SMEM and TMEM allocation (multi-buffering, liveness) |
@@ -146,7 +156,7 @@ recognizes the `scf.while` outer loop (same doc).
 | **Reuse Group** | A set of channels sharing a single physical buffer (`buffer.id`). See [ReuseGroups.md](ReuseGroups.md). |
 | **Multi-buffering** | Allocating N copies of a buffer so the producer can fill copy N+1 while the consumer reads copy N. Controlled by `buffer.copy`. |
 | **Operand D** | The MMA accumulator — the TMEM allocation that both receives MMA output and carries accumulated results across loop iterations. |
-| **Ping-pong** | Named-barrier-based mutual exclusion between two consumer partitions executing expensive ops. |
+| **Ping-pong** | mbarrier-pair-based mutual exclusion between two consumer partitions executing expensive ops. |
 | **Stage / Phase** | Pipeline stage index (which buffer slot) and phase (parity bit for mbarrier wait/arrive). |
 | **Token** | Abstract synchronization primitive (`CreateTokenOp`) that is lowered to hardware mbarrier pairs. |
 | **AccumCnt** | Accumulation counter — a loop-carried value that tracks the current buffer slot for multi-buffered channels. |
@@ -161,6 +171,9 @@ recognizes the `scf.while` outer loop (same doc).
 - [Code Specialization](CodeSpecialization.md) — how ops are cloned into WarpSpecializeOp regions
 - [Partition Loop Peeling](PartitionLoopPeeling.md) — first-tile control-flow peeling after physical specialization
 - [Memory Lowering](MemoryLowering.md) — async copy creation and TMA store lowering
+- [Register Budgets](RegisterBudgets.md) — `minRegAutoWS` / `maxRegAutoWS` / `maxnreg` → per-partition `setmaxnreg`
+- [TMA Descriptors](TMADescriptors.md) — host-side `TensorDescriptor` vs device-side `tl.make_tensor_descriptor` under AutoWS
+- [Auto-TMA Promotion](AutoTMAPromotion.md) — `auto_tma`: TTIR rewrite of pointer loads/stores into TMA descriptor ops before AutoWS
 - [Token & Barrier Lowering](TokenBarrierLowering.md) — lowering abstract tokens to hardware mbarriers
 - [Buffer Allocation](BufferAllocation.md) — channel discovery and SMEM/TMEM allocation hoisting
 - [Accumulation Counters](AccumulationCounters.md) — accumulation counter infrastructure for multi-buffering
@@ -174,7 +187,7 @@ recognizes the `scf.while` outer loop (same doc).
 - [WS Barrier Ordered Region Tracking](WSBarrierOrderedRegionTracking.md) — V2 ordered-region metadata for overlapping channel graphs
 - [WS Barrier Location Unification](WSBarrierLocationUnification.md) — post-interleave co-location of related TMA-ready and TMEM-ready waits
 - [Reuse Groups](ReuseGroups.md) — buffer sharing mechanics
-- [Ping-Pong Scheduling](PingPongScheduling.md) — named barrier insertion for expensive ops
+- [Ping-Pong Scheduling](PingPongScheduling.md) — mbarrier-pair insertion for expensive ops
 - [Utilities](Utilities.md) — `OpBuilderWithAsyncTaskIds`, task ID helpers, location utilities
 - [Memory Planner Visualization](MemoryPlannerVisualization.md) — debug DOT graph tools
 - [TMA Store Wait Pipeline](TMAStoreWaitPipeline.md) — annotation, reordering, and lowering of TMA store waits
