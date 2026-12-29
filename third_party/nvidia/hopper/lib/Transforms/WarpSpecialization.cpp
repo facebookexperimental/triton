@@ -1,6 +1,7 @@
 #include "lib/Dialect/TritonGPU/Transforms/WarpSpecialization/PartitionAttrs.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/Passes.h"
@@ -67,6 +68,30 @@ static Operation *findNestedOperandDUser(triton::FuncOp funcOp) {
     return WalkResult::advance();
   });
   return nestedUser;
+}
+
+// Code partitioning clones only ops with a task and erases the originals, so a
+// side effect without a task (e.g. an atomic whose result is unused) is lost.
+static Operation *findSideEffectWithoutTask(triton::FuncOp funcOp) {
+  Operation *found = nullptr;
+  funcOp.walk([&](Operation *op) {
+    // Barriers and fences only order memory.
+    if (op->getNumRegions() != 0 || !getAsyncTaskIds(op).empty() ||
+        isa<triton::gpu::BarrierOp, triton::nvidia_gpu::FenceAsyncSharedOp>(op))
+      return WalkResult::advance();
+    auto effects = dyn_cast<MemoryEffectOpInterface>(op);
+    if (effects ? !effects.hasEffect<MemoryEffects::Write>()
+                : isMemoryEffectFree(op))
+      return WalkResult::advance();
+    for (Operation *parent = op->getParentOp(); parent != funcOp;
+         parent = parent->getParentOp())
+      if (!getAsyncTaskIds(parent).empty()) {
+        found = op;
+        return WalkResult::interrupt();
+      }
+    return WalkResult::advance();
+  });
+  return found;
 }
 
 static LogicalResult cleanupWarpSpecializedLoops(Operation *op) {
@@ -242,6 +267,12 @@ public:
     if (hasRegisterStagedMMAOperand(funcOp)) {
       LDBG("Warp specialization does not support register-staged MMA "
            "operands. Skipping.");
+      return bailOut(funcOp);
+    }
+
+    if (Operation *op = findSideEffectWithoutTask(funcOp)) {
+      op->emitWarning("meta autoWS cannot place a side-effecting op that no "
+                      "partition uses; compiling without warp specialization");
       return bailOut(funcOp);
     }
 
