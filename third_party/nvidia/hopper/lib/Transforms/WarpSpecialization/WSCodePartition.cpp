@@ -12,7 +12,6 @@
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Interfaces/InferTypeOpInterface.h"
-#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/Passes.h"
@@ -490,36 +489,44 @@ void reorderEpilogOps(const SmallVector<Channel *> &channels,
     // createBuffer inserts local_store ops in producer order, but TMA store
     // consumers execute in descriptor_store order. Preserve that order for
     // stores to the same descriptor so buffer reuse and wait rotation see the
-    // same sequence on both sides of the channel.
+    // same sequence on both sides of the channel. With early TMA store
+    // lowering the consumer is already an async_tma_copy_local_to_global.
     auto restoreDescriptorStoreProducerOrder = [&]() {
       DenseMap<Operation *, unsigned> opOrder;
       unsigned order = 0;
       for (Operation &op : *block)
         opOrder[&op] = order++;
 
-      auto getDescriptorStore = [](Operation *op) -> tt::DescriptorStoreOp {
+      auto getStoreDesc = [](Operation *op) -> Value {
         if (auto store = dyn_cast<tt::DescriptorStoreOp>(op))
-          return store;
+          return store.getDesc();
+        if (auto copy = dyn_cast<ttng::AsyncTMACopyLocalToGlobalOp>(op))
+          return copy.getDesc();
+        return nullptr;
+      };
+      auto getDescriptorStore = [&](Operation *op) -> Operation * {
+        if (getStoreDesc(op))
+          return op;
         for (Operation *user : op->getUsers()) {
-          if (auto store = dyn_cast<tt::DescriptorStoreOp>(user))
-            return store;
+          if (getStoreDesc(user))
+            return user;
         }
         return nullptr;
       };
 
-      using StoreChannel = std::pair<tt::DescriptorStoreOp, Channel *>;
+      using StoreChannel = std::pair<Operation *, Channel *>;
       llvm::MapVector<Value, SmallVector<StoreChannel>> channelsByDesc;
       for (auto *channel : channels) {
         Operation *dstOp = channel->getDstOp();
         if (!epilogOps.contains(dstOp))
           continue;
-        auto store = getDescriptorStore(dstOp);
+        Operation *store = getDescriptorStore(dstOp);
         if (!store || store->getBlock() != block)
           continue;
         Operation *srcOp = channel->getSrcOp();
         if (!srcOp || srcOp->getBlock() != block)
           continue;
-        channelsByDesc[store.getDesc()].push_back({store, channel});
+        channelsByDesc[getStoreDesc(store)].push_back({store, channel});
       }
 
       auto canMoveAfter = [](Operation *op, Operation *insertAfter) {
@@ -541,10 +548,10 @@ void reorderEpilogOps(const SmallVector<Channel *> &channels,
       for (auto &[desc, storeChannels] : channelsByDesc) {
         if (storeChannels.size() < 2)
           continue;
-        llvm::sort(storeChannels,
-                   [&](const StoreChannel &a, const StoreChannel &b) {
-                     return opOrder[a.first] < opOrder[b.first];
-                   });
+        llvm::stable_sort(storeChannels,
+                          [&](const StoreChannel &a, const StoreChannel &b) {
+                            return opOrder[a.first] < opOrder[b.first];
+                          });
 
         Operation *prevSrcOp = nullptr;
         for (auto &[store, channel] : storeChannels) {
@@ -565,13 +572,26 @@ void reorderEpilogOps(const SmallVector<Channel *> &channels,
     // consumer-before-producer pair it has no way to synchronize. Refuse to
     // hoist an op above another op that touches one of the same underlying
     // buffers. Sinking, and ops with no memdesc operand, are unaffected.
+    auto isMemDescView = [](Operation *op) {
+      return isa<ttg::MemDescIndexOp, ttg::MemDescTransOp,
+                 ttg::MemDescReshapeOp, ttg::MemDescReinterpretOp,
+                 ttg::MemDescSubsliceOp>(op);
+    };
+    auto memDescRoot = [&](Value v) {
+      while (Operation *def = v.getDefiningOp()) {
+        if (!isMemDescView(def))
+          break;
+        v = def->getOperand(0);
+      }
+      return v;
+    };
     auto hoistsAcrossMemoryOp = [&](Operation *op, Operation *insertAfter) {
       if (!insertAfter->isBeforeInBlock(op))
         return false;
       DenseSet<Value> roots;
       for (Value v : op->getOperands())
         if (isa<ttg::MemDescType>(v.getType()))
-          roots.insert(mlir::getMemDescRoot(v));
+          roots.insert(memDescRoot(v));
       if (roots.empty())
         return false;
       for (Operation *cur = insertAfter->getNextNode(); cur && cur != op;
@@ -580,29 +600,9 @@ void reorderEpilogOps(const SmallVector<Channel *> &channels,
           continue;
         for (Value v : cur->getOperands())
           if (isa<ttg::MemDescType>(v.getType()) &&
-              roots.contains(mlir::getMemDescRoot(v)))
+              roots.contains(memDescRoot(v)))
             return true;
       }
-      return false;
-    };
-
-    // A TMA staging write has no memdesc operand, so hoistsAcrossMemoryOp
-    // misses it. The staging allocs later share a ring of K copies, so a write
-    // hoisted above an earlier TMA op can overwrite a slot that op still reads.
-    auto isTMAStoreLike = [](Operation *op) {
-      return isa<ttng::AsyncTMACopyLocalToGlobalOp, ttng::AsyncTMAReduceOp>(op);
-    };
-    auto hoistsStagingWriteAcrossTMAOp = [&](Operation *op,
-                                             Operation *insertAfter) {
-      auto alloc = dyn_cast<ttg::LocalAllocOp>(op);
-      if (!alloc || !alloc.getSrc() || !insertAfter->isBeforeInBlock(op))
-        return false;
-      if (llvm::none_of(op->getUsers(), isTMAStoreLike))
-        return false;
-      for (Operation *cur = insertAfter->getNextNode(); cur && cur != op;
-           cur = cur->getNextNode())
-        if (isTMAStoreLike(cur))
-          return true;
       return false;
     };
 
@@ -618,8 +618,7 @@ void reorderEpilogOps(const SmallVector<Channel *> &channels,
             continue;
           // push depOp to be right after its operands
           auto lastOpndOp = lastInBlockOperand(depOp);
-          if (lastOpndOp && !hoistsAcrossMemoryOp(depOp, lastOpndOp) &&
-              !hoistsStagingWriteAcrossTMAOp(depOp, lastOpndOp))
+          if (lastOpndOp && !hoistsAcrossMemoryOp(depOp, lastOpndOp))
             depOp->moveAfter(lastOpndOp);
         }
       }
@@ -896,15 +895,6 @@ static std::pair<Value, Value> getBufferIdxAndPhaseForOutsideLoopOps(
     }
     // Restore insertion point to user
     builder.setInsertionPoint(user);
-  } else if (reuseGrp >= 0 && channel) {
-    // No enclosing loop anywhere, but this allocation is the shared circular
-    // buffer of a reuse group: every member owns a distinct slot. accumCnt is 0
-    // (no iteration) and getStaggeredAccumCnt adds the member's group position,
-    // which is what keeps the data partitions of an epilogue store apart.
-    // `channel` must be the channel that owns `user`, not the group
-    // representative, or all users collapse onto the representative's slot.
-    getBufferIdxAndPhase(builder, user, numBuffers, regionsWithChannels,
-                         bufferIdx, _phase, config, reuseGrp, channel);
   } else {
     // Fallback: if we can't find a parent loop, use constant 0
     // (this should only happen for operations truly outside any loop)
@@ -996,37 +986,6 @@ static bool checkConsumersInLoops(Channel *channel) {
   return false;
 }
 
-/// Return true when every consumer in `consumerTaskId` can use an MMAv5 inline
-/// completion barrier. Channels that reuse a physical slot must agree on the
-/// mode, so one scalar consumer makes the whole task token-based even when
-/// single-copy channels retain separate tokens.
-static bool taskUsesOnlyGen5Consumers(ArrayRef<Channel *> channels,
-                                      AsyncTaskId consumerTaskId) {
-  bool foundConsumer = false;
-  for (Channel *channel : channels) {
-    if (!llvm::is_contained(channel->relation.second, consumerTaskId))
-      continue;
-
-    SmallVector<Operation *> dstOps;
-    if (channel->channelKind == DataChannelKind::SMEMAlloc)
-      static_cast<AllocChannel *>(channel)->getDstOps(dstOps);
-    else
-      dstOps.push_back(channel->getDstOp());
-
-    for (Operation *dst : dstOps) {
-      for (Operation *consumer : getActualConsumers(dst)) {
-        if (!llvm::is_contained(getAsyncTaskIds(consumer), consumerTaskId))
-          continue;
-        foundConsumer = true;
-        if (!isa<ttng::MMAv5OpInterface>(consumer))
-          return false;
-      }
-    }
-  }
-  assert(foundConsumer && "expected a consumer for the channel task");
-  return true;
-}
-
 void createToken(
     const DenseMap<Channel *, SmallVector<Channel *>>
         &channelsGroupedByConsumers,
@@ -1088,6 +1047,9 @@ void createToken(
     // For each reuse group, choose a representative channel.
     int reuseGrp = channelInReuseGroup(channel, config);
     if (reuseGrp >= 0) {
+      // FIXME: check that the other channels in the reuse group have the same
+      // choice about producerBarrier, and consumerBarriers. If not, we should
+      // not set producerBarrier, and consumerBarriers.
       auto *repChannel = config->getGroup(reuseGrp)->channels[0];
       if (channel != repChannel) {
         // This channel is in a reuse group but is not the representative.
@@ -1096,8 +1058,74 @@ void createToken(
         auto repIt = tokenMap.find(repChannel);
         assert(repIt != tokenMap.end() &&
                "Representative channel should have been processed first");
-        // The representative classified every channel in the reuse group.
-        tokenMap[channel] = repIt->second;
+        // Copy the representative's CommChannel (producerBarrier +
+        // its own consumerBarriers).
+        CommChannel commChannel = repIt->second;
+
+        // Fix 1 (BwdTmemDotAttrsDeadlock.md): the representative's
+        // consumerBarriers only covers the representative's own
+        // consumer task. For non-representative channels whose
+        // consumer lives in a DIFFERENT task (e.g. FA-bwd
+        // `_BWD_DOT_ATTRS_TMEM` 3-channel reuse group {dpT, dq,
+        // dsT_0}: dpT's consumer is in computation task 3 but
+        // dsT_0's consumer dk MMA is in gemm task 1), allocate a
+        // dedicated gen5 consumer barrier for each missing
+        // consumer task. Without this the dsT_0 channel's
+        // consumer-release path silently drops at line 3522
+        // (`if (commChannel.consumerBarriers.count(consumerTaskId))`
+        // is false), so dk MMA never gets its TMEM-A
+        // completion-barrier attachment and the next iteration's
+        // computation-partition tmem_store deadlocks waiting on
+        // dsT_0's empty mbarrier.
+        auto dstOp = it->second.front()->getDstOp();
+        for (auto consumerAsyncTaskId : channel->relation.second) {
+          if (commChannel.consumerBarriers.count(consumerAsyncTaskId))
+            continue;
+          // Recompute useGen5Barrier for THIS channel's consumer task,
+          // mirroring the logic used for the representative below
+          // (lines 1416-1455).
+          DenseSet<Operation *> actualConsumers;
+          SmallVector<Operation *> dstOps;
+          if (channel->channelKind == DataChannelKind::SMEMAlloc) {
+            auto *cAlloc = static_cast<AllocChannel *>(channel);
+            cAlloc->getDstOps(dstOps);
+          } else {
+            dstOps.push_back(dstOp);
+          }
+          bool useGen5Barrier = true;
+          for (auto *dst : dstOps) {
+            auto consumers = getActualConsumers(dst);
+            for (auto *t : consumers) {
+              SmallVector<AsyncTaskId> asyncTasks = getAsyncTaskIds(t);
+              if (asyncTasks.empty())
+                continue;
+              if (std::find(asyncTasks.begin(), asyncTasks.end(),
+                            consumerAsyncTaskId) != asyncTasks.end()) {
+                actualConsumers.insert(t);
+                if (!isa<ttng::TCGen5MMAOp>(t))
+                  useGen5Barrier = false;
+              }
+            }
+          }
+          if (actualConsumers.empty() || !useGen5Barrier)
+            continue;
+          Value v = createBarrierAlloc(funcOp, channel->getNumBuffers(),
+                                       channel->srcName);
+          commChannel.consumerBarriers[consumerAsyncTaskId] = v;
+          LDBG("createToken Fix1: non-rep channel "
+               << channel->uniqID
+               << " allocated gen5 consumer barrier for task "
+               << consumerAsyncTaskId << " (rep channel " << repChannel->uniqID
+               << " did not cover this task)");
+        }
+
+        // Share the (possibly extended) CommChannel.
+        tokenMap[channel] = commChannel;
+        LDBG("createToken: channel "
+             << channel->uniqID
+             << " shares CommChannel from representative channel "
+             << repChannel->uniqID << " ("
+             << commChannel.consumerBarriers.size() << " consumer barriers)");
         continue;
       }
     }
@@ -1144,15 +1172,6 @@ void createToken(
     } else {
       channelsForComm.push_back(channel);
     }
-    SmallVector<Channel *> channelsForClassification = channelsForComm;
-    int physicalReuseGrp =
-        channelInReuseGroup(channel, config, /*reuseBarrier=*/false);
-    if (reuseGrp < 0 && physicalReuseGrp >= 0) {
-      channelsForClassification.clear();
-      auto *group = config->getGroup(physicalReuseGrp);
-      channelsForClassification.append(group->channels.begin(),
-                                       group->channels.end());
-    }
 
     // Check if the channel group needs token-based synchronization.
     // Reuse groups share one CommChannel, so this must consider every channel
@@ -1167,9 +1186,6 @@ void createToken(
             commChannel.consumerBarriers.count(consumerAsyncTaskId))
           continue;
 
-        bool useGen5Barrier = taskUsesOnlyGen5Consumers(
-            channelsForClassification, consumerAsyncTaskId);
-
         // It is possible that this channel has two consumer taskIds.
         // We can have multiple consumer ops for AllocChannel, or one consumer
         // op has multiple actual consumers. Here we collect all consumer ops.
@@ -1181,6 +1197,9 @@ void createToken(
         } else {
           dstOps.push_back(sourceDstOp);
         }
+        // If all actual consumers are MMAv5 ops, we can use their inline
+        // completion barriers for consumer release.
+        bool useGen5Barrier = true;
         for (auto *dst : dstOps) {
           auto consumers = getActualConsumers(dst);
           for (auto *t : consumers) {
@@ -1200,6 +1219,14 @@ void createToken(
             if (std::find(asyncTasks.begin(), asyncTasks.end(),
                           consumerAsyncTaskId) != asyncTasks.end()) {
               actualConsumers.insert(t);
+              // XXX: Op can have multiple async tasks
+
+              // If consumer and producer are not in the same block, but
+              // as long as all consumers are MMAv5 ops, we can use their
+              // inline completion barrier path. Remove
+              // producerOp->getBlock() != t->getBlock()
+              if (!isa<ttng::MMAv5OpInterface>(t))
+                useGen5Barrier = false;
             }
           }
         }
@@ -1380,14 +1407,6 @@ static ttnvws::DescriptorLoadOp getConvertedDescriptorLoad(Operation *srcOp) {
       return nvwsLoad;
   return nullptr;
 }
-
-/// Return true unless every transitive use of `root` is known to preserve the
-/// allocation and its contents. Reusing a source-bearing allocation aliases
-/// its storage, so a write or free through any memdesc view would change the
-/// new consumer's value or lifetime. Region-bearing and region-branching users
-/// are rejected conservatively because this analysis does not follow their
-/// control-flow aliases.
-static bool hasTransitiveInvalidatingEffect(Value root);
 
 // Create a local buffer for register channels. Return the allocated buffer and
 // the new producer (reloaded value).
@@ -1961,21 +1980,6 @@ DenseMap<Channel *, Value> createBufferForAllocs(
     DenseMap<Operation *, Value> userToBufIdx;
     int reuseGrp = channelInReuseGroup(channel, config);
 
-    // One allocation can back several channels (one producer/consumer pair per
-    // data partition or epilogue subtile). Slot selection is per channel, so a
-    // user must be attributed to the channel it actually belongs to; `channel`
-    // is only the group representative.
-    SmallVector<Channel *> allocChannels;
-    for (auto *c : orderedChannels)
-      if (c->getAllocOp() == oldAllocOp)
-        allocChannels.push_back(c);
-    auto ownerChannelFor = [&](Operation *user) -> Channel * {
-      for (auto *c : allocChannels)
-        if (c->getSrcOp() == user || c->getDstOp() == user)
-          return c;
-      return channel;
-    };
-
     bool isOperandDTmem = false;
     if (channel->channelKind == DataChannelKind::TMEMAlloc) {
       auto *tmemCh = static_cast<ttng::TmemAllocChannel *>(channel);
@@ -2013,7 +2017,7 @@ DenseMap<Channel *, Value> createBufferForAllocs(
                                bufferIdx, _phase, config, reuseGrp, channel);
         } else {
           std::tie(bufferIdx, _phase) = getBufferIdxAndPhaseForOutsideLoopOps(
-              builder, user, ownerChannelFor(user), oldAllocOp, numBuffers,
+              builder, user, channel, oldAllocOp, numBuffers,
               regionsWithChannels, config, reuseGrp);
         }
       } else if (auto forOp = user->getParentOfType<scf::ForOp>()) {
@@ -2064,8 +2068,8 @@ DenseMap<Channel *, Value> createBufferForAllocs(
         // iteration. Find the parent loop that this
         // operation came from by walking up the IR.
         std::tie(bufferIdx, _phase) = getBufferIdxAndPhaseForOutsideLoopOps(
-            builder, user, ownerChannelFor(user), oldAllocOp, numBuffers,
-            regionsWithChannels, config, reuseGrp);
+            builder, user, channel, oldAllocOp, numBuffers, regionsWithChannels,
+            config, reuseGrp);
       }
       userToBufIdx[user] = bufferIdx;
     }
@@ -2314,7 +2318,7 @@ desyncMMAv5Op(OpBuilderWithAsyncTaskIds &builder, ttng::MMAv5OpInterface mmaOp,
   return waitOp;
 }
 
-void replaceBufferReuse(triton::FuncOp funcOp, ReuseConfig *config) {
+LogicalResult replaceBufferReuse(triton::FuncOp funcOp, ReuseConfig *config) {
   // Collapse every reuse group: rewrite each non-representative channel's
   // allocation onto the representative's allocation and erase it. We iterate
   // config->groups directly -- the source of truth for what must be collapsed
@@ -2429,7 +2433,6 @@ void replaceBufferReuse(triton::FuncOp funcOp, ReuseConfig *config) {
           }
         }
 
-        // If all representatives fail, emit error and crash
         if (!reinter) {
           channel->getAllocOp()->emitError(
               "Failed to allocate TMEM buffer: out of bounds. "
@@ -2438,8 +2441,7 @@ void replaceBufferReuse(triton::FuncOp funcOp, ReuseConfig *config) {
               << channel->uniqID << ", offset: " << offset;
           repCh->getAllocOp()->emitRemark(
               "Representative channel that caused the failure");
-          llvm_unreachable(
-              "TMEM allocation out of bounds - no SMEM fallback available");
+          return failure();
         }
 
         LLVM_DEBUG({
@@ -2461,12 +2463,113 @@ void replaceBufferReuse(triton::FuncOp funcOp, ReuseConfig *config) {
       channel->defunct = true;
     }
   }
+  return success();
+}
+
+// Resolve the planner `buffer.id` carried by a channel buffer value. The id is
+// stamped on the allocating op (local_alloc / tmem_alloc); look through
+// effect-free single-operand view ops (subslice/subview/reinterpret) to reach
+// it. Returns nullopt when the id cannot be resolved (e.g. block arguments or
+// ops without the stamp); callers treat that as unknown.
+static std::optional<int> getGuardedBufferId(Value buffer) {
+  Operation *op = buffer.getDefiningOp();
+  // Stop at anything with memory effects: a copy materializes a different
+  // buffer, so its source's id must not be attributed to it.
+  while (op && !op->getAttrOfType<IntegerAttr>("buffer.id")) {
+    if (!mlir::isMemoryEffectFree(op) || op->getNumOperands() != 1 ||
+        op->getNumResults() != 1)
+      return std::nullopt;
+    Value src = op->getOperand(0);
+    if (!isa<ttg::MemDescType>(src.getType()) ||
+        !isa<ttg::MemDescType>(op->getResult(0).getType()))
+      return std::nullopt;
+    op = src.getDefiningOp();
+  }
+  if (!op)
+    return std::nullopt;
+  return (int)op->getAttrOfType<IntegerAttr>("buffer.id").getInt();
+}
+
+static void collectChannelSyncValues(const CommChannel &comm,
+                                     DenseSet<Value> &syncValues) {
+  for (auto &kv : comm.tokens)
+    syncValues.insert(kv.second);
+  if (comm.producerBarrier)
+    syncValues.insert(*comm.producerBarrier);
+  for (auto &kv : comm.consumerBarriers)
+    syncValues.insert(kv.second);
+}
+
+static bool channelSharesSync(const CommChannel &comm,
+                              const DenseSet<Value> &syncValues) {
+  for (auto &kv : comm.tokens)
+    if (syncValues.contains(kv.second))
+      return true;
+  if (comm.producerBarrier && syncValues.contains(*comm.producerBarrier))
+    return true;
+  for (auto &kv : comm.consumerBarriers)
+    if (syncValues.contains(kv.second))
+      return true;
+  return false;
+}
+
+// Guarded buffer ids for endpoints created for `channels`: each channel's own
+// buffer id, plus the ids of any channels sharing a token or barrier alloc
+// with them. Channels sharing a barrier interact through its phase protocol,
+// so an endpoint on the shared barrier guards all of them. Channels whose id
+// cannot be resolved are skipped (unknown); the stamped set stays sound.
+static SmallVector<int>
+getGuardedBufferIds(ArrayRef<Channel *> channels,
+                    const DenseMap<Channel *, CommChannel> &tokenMap,
+                    const DenseMap<Channel *, Value> &bufferMap) {
+  DenseSet<Value> syncValues;
+  for (Channel *ch : channels) {
+    auto it = tokenMap.find(ch);
+    if (it != tokenMap.end())
+      collectChannelSyncValues(it->second, syncValues);
+  }
+  SmallVector<int> ids;
+  DenseSet<int> seen;
+  auto addChannel = [&](Channel *ch) {
+    auto it = bufferMap.find(ch);
+    if (it == bufferMap.end())
+      return;
+    if (auto id = getGuardedBufferId(it->second))
+      if (seen.insert(*id).second)
+        ids.push_back(*id);
+  };
+  for (Channel *ch : channels)
+    addChannel(ch);
+  if (!syncValues.empty()) {
+    for (auto &kv : tokenMap) {
+      if (channelSharesSync(kv.second, syncValues))
+        addChannel(kv.first);
+    }
+  }
+  return ids;
+}
+
+static SmallVector<int>
+getGuardedBufferIds(Channel *channel,
+                    const DenseMap<Channel *, CommChannel> &tokenMap,
+                    const DenseMap<Channel *, Value> &bufferMap) {
+  return getGuardedBufferIds(ArrayRef<Channel *>(&channel, 1), tokenMap,
+                             bufferMap);
+}
+
+static SmallVector<int>
+getGuardedBufferIds(Channel *first, Channel *second,
+                    const DenseMap<Channel *, CommChannel> &tokenMap,
+                    const DenseMap<Channel *, Value> &bufferMap) {
+  Channel *channels[2] = {first, second};
+  return getGuardedBufferIds(ArrayRef<Channel *>(channels, 2), tokenMap,
+                             bufferMap);
 }
 
 // Lower producers for channels. Here channels are grouped in
 // "channelsGroupedByConsumers". tokenMap tracks the set of tokens for each
 // channel.
-void insertAsyncComm(
+LogicalResult insertAsyncComm(
     triton::FuncOp funcOp,
     const DenseMap<Channel *, SmallVector<Channel *>>
         &channelsGroupedByConsumers,
@@ -2476,6 +2579,11 @@ void insertAsyncComm(
     const DenseMap<Channel *, Value> &bufferMap,
     const DenseMap<Channel *, std::pair<Operation *, Operation *>> &copyOpMap,
     DenseSet<Operation *> &regionsWithChannels, ReuseConfig *config) {
+
+  // The `tt.autows` switches are fixed for the whole function, so read them
+  // once here instead of re-walking and re-parsing per fused TMA barrier.
+  const bool twoCTADirectWait =
+      getAutoWSBooleanFlag(funcOp, kAutoWSTwoCTADirectWaitKey);
 
   // SubtiledRegionOp is a sequencing marker, not a control flow boundary.
   // Skip it when walking parent chains so that ops inside it are treated
@@ -2763,7 +2871,7 @@ void insertAsyncComm(
           << "'). Its producer most likely lives inside a ttng.subtiled_region "
              "whose shared per-tile buffer position was consumed by another "
              "channel; this subtiled-region channel topology is not supported.";
-      llvm_unreachable("insertAsyncComm: null producer for channel");
+      return failure();
     }
     auto producerBlock = frontSrcOp->getBlock();
     Operation *headProducer = nullptr;
@@ -2793,7 +2901,7 @@ void insertAsyncComm(
           << "'). Its consumer most likely lives inside a ttng.subtiled_region "
              "whose shared per-tile buffer position was consumed by another "
              "channel; this subtiled-region channel topology is not supported.";
-      llvm_unreachable("insertAsyncComm: null consumer for channel");
+      return failure();
     }
     auto consumerBlock = frontDstOp->getBlock();
     Operation *headConsumer = nullptr;
@@ -3298,7 +3406,7 @@ void insertAsyncComm(
               }
             }
             os << " ]";
-            llvm::report_fatal_error(llvm::Twine(
+            funcOp.emitError(llvm::Twine(
                 "TMEM reuse group with >= 3 buffers has no unique "
                 "dependency-chain order: the shared TMEM slot's producers and "
                 "consumers are not totally ordered, so a correct reuse barrier "
@@ -3307,6 +3415,7 @@ void insertAsyncComm(
                 "e.g. ensure dk reads dsT before dq overwrites the shared "
                 "slot." +
                 detail));
+            return failure();
           }
           if (verifyReuseGroupCrossPartition(group)) {
             // A5: cross-partition dependency-chain reuse (e.g. FA-bwd
@@ -3395,7 +3504,7 @@ void insertAsyncComm(
                 auto *curConsumer = ordered[i]->getDstOp();
                 if (prevConsumer->getBlock() == curConsumer->getBlock() &&
                     !appearsBefore(prevConsumer, curConsumer)) {
-                  llvm::report_fatal_error(
+                  curConsumer->emitError(
                       "N-buffer reuse group: producer and consumer orderings "
                       "are "
                       "inconsistent. Producer order has channel " +
@@ -3404,6 +3513,7 @@ void insertAsyncComm(
                       ", but consumer order is reversed. This would cause a "
                       "deadlock in the intra-iteration reuse dependency "
                       "chain.");
+                  return failure();
                 }
               }
               // Find masterChannel's position in the ordered list.
@@ -3492,17 +3602,6 @@ void insertAsyncComm(
         LDBG("call getBufferIdxAndPhase2 ");
         headProducer->dump();
       });
-      getBufferIdxAndPhase(builder, headProducer,
-                           kv.second.front()->getNumBuffers(),
-                           regionsWithChannels, bufferIdx, phase, config,
-                           reuseGrp, masterChannel);
-    } else if (reuseGrp >= 0) {
-      // Producer is outside any loop but shares one barrier array with the
-      // other members of its reuse group (buffer.copy > 1 -- see
-      // channelInReuseGroup). There is no iteration to count, so accumCnt is 0,
-      // but the members must still land on distinct slots; getStaggeredAccumCnt
-      // supplies the member's group position.
-      builder.setInsertionPoint(tmaHeadProducer);
       getBufferIdxAndPhase(builder, headProducer,
                            kv.second.front()->getNumBuffers(),
                            regionsWithChannels, bufferIdx, phase, config,
@@ -3782,6 +3881,9 @@ void insertAsyncComm(
             WSBarrierAttr::forDstTaskAndDirection(
                 funcOp.getContext(), masterChannel->relation.first,
                 WSBarrierAttr::kDirectionForward)
+                .withGuardedBufferIds(
+                    funcOp.getContext(),
+                    getGuardedBufferIds(masterChannel, tokenMap, bufferMap))
                 .build(funcOp.getContext());
         // Move the completion barrier to the last MMA of a fused producer
         // range. Only the fused-MMA shape this was designed for qualifies:
@@ -4110,6 +4212,10 @@ void insertAsyncComm(
               headProducer->getLoc(), guardToken, bufferIdx, phase,
               WSBarrierAttr::forDstTask(funcOp.getContext(),
                                         foundGuardCh->relation.first)
+                  .withGuardedBufferIds(
+                      funcOp.getContext(),
+                      getGuardedBufferIds(masterChannel, foundGuardCh, tokenMap,
+                                          bufferMap))
                   .build(funcOp.getContext()));
 
           // Insert ConsumerReleaseOp after the guard channel's
@@ -4134,6 +4240,10 @@ void insertAsyncComm(
               guardConsumerReleasePoint->getLoc(), guardToken, guardBufIdx,
               WSBarrierAttr::forDstTask(funcOp.getContext(),
                                         masterChannel->relation.first)
+                  .withGuardedBufferIds(
+                      funcOp.getContext(),
+                      getGuardedBufferIds(masterChannel, foundGuardCh, tokenMap,
+                                          bufferMap))
                   .build(funcOp.getContext()));
 
           LLVM_DEBUG({
@@ -4156,10 +4266,14 @@ void insertAsyncComm(
           }
           mmaOp.setIsAsync(true);
         } else {
-          auto waitConstraints = WSBarrierAttr::forDstTaskAndDirection(
-                                     funcOp.getContext(), consumerTaskId,
-                                     WSBarrierAttr::kDirectionBackward)
-                                     .build(funcOp.getContext());
+          auto waitConstraints =
+              WSBarrierAttr::forDstTaskAndDirection(
+                  funcOp.getContext(), consumerTaskId,
+                  WSBarrierAttr::kDirectionBackward)
+                  .withGuardedBufferIds(
+                      funcOp.getContext(),
+                      getGuardedBufferIds(masterChannel, tokenMap, bufferMap))
+                  .build(funcOp.getContext());
           // If the channel's producer lives in a loop that strictly encloses
           // the consumer MMA's loop, the buffer is loop-invariant across the
           // inner loop (e.g. HSTU reduce_dq: k/v are TMA-loaded per KV block in
@@ -4172,14 +4286,11 @@ void insertAsyncComm(
           bool releaseOnLastIterOnly = false;
           if (addCompletionBarrier) {
             if (auto mmaLoop = mmaOp->getParentOfType<scf::ForOp>()) {
-              Operation *prodLoop = headProducer->getParentOp();
-              while (prodLoop && !isa<scf::ForOp, scf::WhileOp>(prodLoop))
-                prodLoop = prodLoop->getParentOp();
-              if (prodLoop) {
+              if (auto prodLoop = headProducer->getParentOfType<scf::ForOp>()) {
                 for (Operation *anc = mmaLoop->getParentOp();
                      anc && !isa<triton::FuncOp>(anc);
                      anc = anc->getParentOp()) {
-                  if (anc == prodLoop) {
+                  if (anc == prodLoop.getOperation()) {
                     releaseOnLastIterOnly = true;
                     break;
                   }
@@ -4230,7 +4341,7 @@ void insertAsyncComm(
                  .second;
       }
       // Use token for producer acquire and consumer release.
-      if (!commChannel.consumerBarriers.count(token.first)) {
+      if (commChannel.consumerBarriers.empty()) {
         // Insert ProducerAcquireOp before the producer.
         auto producerAcquirePoint =
             getSameLevelOp(headConsumer, tmaHeadProducer);
@@ -4261,6 +4372,10 @@ void insertAsyncComm(
               tileBuilder.createWithAsyncTaskIds<ttnvws::ProducerAcquireOp>(
                   annotTarget->getLoc(), perTileTok, tileBufIdx, tilePhase,
                   WSBarrierAttr::forDstTask(funcOp.getContext(), token.first)
+                      .withGuardedBufferIds(funcOp.getContext(),
+                                            getGuardedBufferIds(masterChannel,
+                                                                tokenMap,
+                                                                bufferMap))
                       .build(funcOp.getContext()));
               LDBG("create inline per-tile ProducerAcquire in SubtiledRegionOp "
                    << masterChannel->uniqID << " ");
@@ -4280,6 +4395,9 @@ void insertAsyncComm(
             tileBuilder.createWithAsyncTaskIds<ttnvws::ProducerAcquireOp>(
                 annotTarget->getLoc(), tileToken, tileBufIdx, tilePhase,
                 WSBarrierAttr::forDstTask(funcOp.getContext(), token.first)
+                    .withGuardedBufferIds(
+                        funcOp.getContext(),
+                        getGuardedBufferIds(masterChannel, tokenMap, bufferMap))
                     .build(funcOp.getContext()));
             LDBG("create inline ProducerAcquire in SubtiledRegionOp "
                  << masterChannel->uniqID << " ");
@@ -4297,6 +4415,10 @@ void insertAsyncComm(
               builder.createWithAsyncTaskIds<ttnvws::ProducerAcquireOp>(
                   headProducer->getLoc(), token.second, bufferIdx, phase,
                   WSBarrierAttr::forDstTask(funcOp.getContext(), token.first)
+                      .withGuardedBufferIds(funcOp.getContext(),
+                                            getGuardedBufferIds(masterChannel,
+                                                                tokenMap,
+                                                                bufferMap))
                       .build(funcOp.getContext()));
           LLVM_DEBUG({
             LDBG("Insert ProducerAcquireOp " << masterChannel->uniqID << " ");
@@ -4338,13 +4460,15 @@ void insertAsyncComm(
             auto cbIt =
                 earlyTokenIt->second.consumerBarriers.find(earlyToken.first);
             if (cbIt != earlyTokenIt->second.consumerBarriers.end()) {
-              if (elidedCompletionArrival.contains(earlyChannelForReuseSync))
-                llvm::report_fatal_error(
+              if (elidedCompletionArrival.contains(earlyChannelForReuseSync)) {
+                funcOp.emitError(
                     llvm::Twine(
                         "intra-iteration reuse sync would wait on channel ") +
                     llvm::Twine(earlyChannelForReuseSync->uniqID) +
                     "'s consumer barrier, but its completion arrival was "
                     "elided by the whole-TMEM-overwrite proof");
+                return failure();
+              }
               Value cbar =
                   getBarrierForPipelineStage(builder, cbIt->second, bufferIdx);
               Value phI32 = builder.createWithAsyncTaskIds<arith::ExtUIOp>(
@@ -4365,6 +4489,11 @@ void insertAsyncComm(
                     phaseFlipped,
                     WSBarrierAttr::forDstTask(funcOp.getContext(),
                                               earlyToken.first)
+                        .withGuardedBufferIds(
+                            funcOp.getContext(),
+                            getGuardedBufferIds(masterChannel,
+                                                earlyChannelForReuseSync,
+                                                tokenMap, bufferMap))
                         .build(funcOp.getContext()));
             acquireOp->emitRemark()
                 << "reuse barrier: channel " << masterChannel->uniqID
@@ -4408,13 +4537,15 @@ void insertAsyncComm(
             auto wcbIt =
                 wrapTokenIt->second.consumerBarriers.find(wrapToken.first);
             if (wcbIt != wrapTokenIt->second.consumerBarriers.end()) {
-              if (elidedCompletionArrival.contains(wrapCh))
-                llvm::report_fatal_error(
+              if (elidedCompletionArrival.contains(wrapCh)) {
+                funcOp.emitError(
                     llvm::Twine(
                         "wrap-around reuse sync would wait on channel ") +
                     llvm::Twine(wrapCh->uniqID) +
                     "'s consumer barrier, but its completion arrival was "
                     "elided by the whole-TMEM-overwrite proof");
+                return failure();
+              }
               Value cbar =
                   getBarrierForPipelineStage(builder, wcbIt->second, bufferIdx);
               Value phI32 = builder.createWithAsyncTaskIds<arith::ExtUIOp>(
@@ -4428,6 +4559,10 @@ void insertAsyncComm(
                     headProducer->getLoc(), wrapToken.second, bufferIdx, phase,
                     WSBarrierAttr::forDstTask(funcOp.getContext(),
                                               wrapToken.first)
+                        .withGuardedBufferIds(
+                            funcOp.getContext(),
+                            getGuardedBufferIds(masterChannel, wrapCh, tokenMap,
+                                                bufferMap))
                         .build(funcOp.getContext()));
           }
         }
@@ -4467,6 +4602,10 @@ void insertAsyncComm(
               tileBuilder.createWithAsyncTaskIds<ttnvws::ProducerCommitOp>(
                   annotTarget->getLoc(), perTileTok, tileBufIdx,
                   WSBarrierAttr::forDstTask(funcOp.getContext(), token.first)
+                      .withGuardedBufferIds(funcOp.getContext(),
+                                            getGuardedBufferIds(masterChannel,
+                                                                tokenMap,
+                                                                bufferMap))
                       .build(funcOp.getContext()));
               emittedSubtiledPerTileProducer.insert(
                   commitSubtiled.getOperation());
@@ -4487,6 +4626,9 @@ void insertAsyncComm(
             tileBuilder.createWithAsyncTaskIds<ttnvws::ProducerCommitOp>(
                 annotTarget->getLoc(), tileToken, tileBufIdx,
                 WSBarrierAttr::forDstTask(funcOp.getContext(), token.first)
+                    .withGuardedBufferIds(
+                        funcOp.getContext(),
+                        getGuardedBufferIds(masterChannel, tokenMap, bufferMap))
                     .build(funcOp.getContext()));
             LDBG("create inline ProducerCommit in SubtiledRegionOp "
                  << masterChannel->uniqID << " ");
@@ -4505,6 +4647,10 @@ void insertAsyncComm(
               builder.createWithAsyncTaskIds<ttnvws::ProducerCommitOp>(
                   tailProducer->getLoc(), token.second, bufferIdx,
                   WSBarrierAttr::forDstTask(funcOp.getContext(), token.first)
+                      .withGuardedBufferIds(funcOp.getContext(),
+                                            getGuardedBufferIds(masterChannel,
+                                                                tokenMap,
+                                                                bufferMap))
                       .build(funcOp.getContext()));
         }
       }
@@ -4622,6 +4768,9 @@ void insertAsyncComm(
           builder.createWithAsyncTaskIds<ttnvws::ProducerAcquireOp>(
               sibProducer->getLoc(), token, sibBufferIdx, ownerPhase,
               WSBarrierAttr::forDstTask(funcOp.getContext(), consumerTask)
+                  .withGuardedBufferIds(
+                      funcOp.getContext(),
+                      getGuardedBufferIds(sib, tokenMap, bufferMap))
                   .build(funcOp.getContext()));
         }
       }
@@ -4670,6 +4819,9 @@ void insertAsyncComm(
                 ownerOverwriteLoop.getLoc(), sibTok.second, sibBufferIdx,
                 sibPhase,
                 WSBarrierAttr::forDstTask(funcOp.getContext(), sibTok.first)
+                    .withGuardedBufferIds(
+                        funcOp.getContext(),
+                        getGuardedBufferIds(sib, tokenMap, bufferMap))
                     .build(funcOp.getContext()));
           }
         }
@@ -4737,6 +4889,9 @@ void insertAsyncComm(
               insertTarget->getLoc(), tileToken, tileBufIdx, tilePhase,
               WSBarrierAttr::forDstTask(funcOp.getContext(),
                                         masterChannel->relation.first)
+                  .withGuardedBufferIds(
+                      funcOp.getContext(),
+                      getGuardedBufferIds(masterChannel, tokenMap, bufferMap))
                   .build(funcOp.getContext()));
           LDBG("create inline ConsumerWait in SubtiledRegionOp "
                << masterChannel->uniqID << " ");
@@ -4752,6 +4907,9 @@ void insertAsyncComm(
               tokenHeadConsumer->getLoc(), token.second, bufferIdx, phase,
               WSBarrierAttr::forDstTask(funcOp.getContext(),
                                         masterChannel->relation.first)
+                  .withGuardedBufferIds(
+                      funcOp.getContext(),
+                      getGuardedBufferIds(masterChannel, tokenMap, bufferMap))
                   .build(funcOp.getContext()));
           // Propagate the actual consumer's loop schedule to the
           // phase/bufferIdx value ops. These were computed earlier (by
@@ -4785,10 +4943,8 @@ void insertAsyncComm(
       }
 
       // Insert ConsumerReleaseOp, if consumer is not an MMAv5 op. For MMAv5,
-      // MMA lowering will handle the ConsumerReleaseOp. A channel can mix MMAv5
-      // and non-MMAv5 consumers, so check the barrier per consumer task rather
-      // than treating the whole channel as all-MMAv5 or all-token-based.
-      if (!commChannel.consumerBarriers.count(token.first)) {
+      // MMA lowering will handle the ConsumerReleaseOp.
+      if (commChannel.consumerBarriers.empty()) {
         // Route the release off this token's OWN tail consumer, mirroring the
         // per-token tokenHeadConsumer the ConsumerWait uses. The group-wide
         // `tailConsumer` is the last consumer op regardless of task, which for
@@ -4889,6 +5045,10 @@ void insertAsyncComm(
                     consumerReleasePoint->getLoc(), token.second, bufferIdx,
                     WSBarrierAttr::forDstTask(funcOp.getContext(),
                                               masterChannel->relation.first)
+                        .withGuardedBufferIds(funcOp.getContext(),
+                                              getGuardedBufferIds(masterChannel,
+                                                                  tokenMap,
+                                                                  bufferMap))
                         .build(funcOp.getContext()));
             if (readsGenerically)
               releaseOp->setAttr(ttng::kFenceGenericReadsAttrName,
@@ -4958,11 +5118,14 @@ void insertAsyncComm(
           WSBarrierAttr::forDstTaskAndDirection(
               funcOp.getContext(), masterChannel->relation.first,
               WSBarrierAttr::kDirectionForward)
+              .withGuardedBufferIds(
+                  funcOp.getContext(),
+                  getGuardedBufferIds(masterChannel, tokenMap, bufferMap))
               .build(funcOp.getContext());
-      optimizeTMALoads(builder, tmaLoads, *commChannel.producerBarrier,
-                       bufferIdx, bufferIdx, phase, tmaHeadProducer,
-                       headConsumer, consumerWaitPoint,
-                       additionalConsumerTaskIds, waitConstraints);
+      optimizeTMALoads(
+          builder, tmaLoads, *commChannel.producerBarrier, bufferIdx, bufferIdx,
+          phase, tmaHeadProducer, headConsumer, consumerWaitPoint,
+          additionalConsumerTaskIds, waitConstraints, twoCTADirectWait);
     }
   }
 
@@ -5011,6 +5174,7 @@ void insertAsyncComm(
     for (auto &token : commChannel.second.tokens)
       removeTokenfNotUsed(token.second);
   }
+  return success();
 }
 
 void foldLocalLoads(triton::FuncOp funcOp) {
@@ -5081,13 +5245,8 @@ static void separateLocalAllocWithSrc(triton::FuncOp &funcOp) {
         allocDescType.getMemorySpace(), /*mutableMemory*/ true);
 
     builder.setInsertionPoint(allocOp);
-    ttg::LocalAllocOp newAlloc;
-    if (auto alignment = allocOp.getAlignment())
-      newAlloc = ttg::LocalAllocOp::create(builder, allocOp.getLoc(),
-                                           memdescType, Value(), *alignment);
-    else
-      newAlloc =
-          ttg::LocalAllocOp::create(builder, allocOp.getLoc(), memdescType);
+    auto newAlloc =
+        ttg::LocalAllocOp::create(builder, allocOp.getLoc(), memdescType);
 
     auto originTaskIds = builder.getAsyncTaskIds();
     auto originLoopScheduleInfo = builder.getLoopScheduleInfo();
@@ -5204,78 +5363,43 @@ static void swapTransposedLocalAllocs(triton::FuncOp &funcOp) {
   }
 }
 
-static bool hasTransitiveInvalidatingEffect(Value root) {
-  SmallVector<Value> worklist = {root};
-  DenseSet<Value> visited;
-  while (!worklist.empty()) {
-    Value value = worklist.pop_back_val();
-    if (!visited.insert(value).second)
-      continue;
-    for (Operation *user : value.getUsers()) {
-      if (user->getNumRegions() != 0 ||
-          isa<scf::YieldOp, scf::ConditionOp>(user))
-        return true;
-      if (auto effects = dyn_cast<MemoryEffectOpInterface>(user)) {
-        SmallVector<MemoryEffects::EffectInstance> instances;
-        effects.getEffects(instances);
-        for (const auto &instance : instances) {
-          if (!isa<MemoryEffects::Write, MemoryEffects::Free>(
-                  instance.getEffect()))
-            continue;
-          if (!instance.getValue() || instance.getValue() == value)
-            return true;
-        }
-      } else if (!isMemoryEffectFree(user)) {
-        return true;
-      }
-      for (Value result : user->getResults()) {
-        if (isa<ttg::MemDescType>(result.getType()))
-          worklist.push_back(result);
-      }
-    }
-  }
-  return false;
-}
-
-/// Return whether two allocations differ only in task ownership. Other
-/// attributes may encode allocation requirements, so they must match before
-/// one allocation can replace the other. Task IDs are merged separately.
-static bool haveCompatibleAllocAttrs(ttg::LocalAllocOp lhs,
-                                     ttg::LocalAllocOp rhs) {
-  auto attrsMatch = [](Operation *a, Operation *b) {
-    for (NamedAttribute attr : a->getAttrs()) {
-      if (attr.getName() == kAsyncTaskIdAttrName)
-        continue;
-      if (b->getAttr(attr.getName()) != attr.getValue())
-        return false;
-    }
-    return true;
-  };
-  return attrsMatch(lhs, rhs) && attrsMatch(rhs, lhs);
-}
-
-/// Coalesce redundant read-only allocations of one descriptor result. The
-/// canonical allocation must dominate the replacement and have the same
-/// MemDescType and allocation attributes. Its task IDs are extended to retain
-/// the ownership recorded on every replaced allocation.
+// Merge duplicate local_alloc ops that have:
+// 1. Same source value
+// 2. Same SMEM layout (MemDescType)
+// 3. No modification to the source value between the allocs
+//
+// This optimization is enabled after swapTransposedLocalAllocs, which
+// normalizes transposed allocs to use non-transposed layout so they can
+// share the same buffer.
+//
+// Before:
+//   %val = descriptor_load ...
+//   %a = local_alloc %val -> memdesc<#shared>
+//   ... (no modification to %val) ...
+//   %b = local_alloc %val -> memdesc<#shared>  // same src, same layout
+//
+// After:
+//   %val = descriptor_load ...
+//   %a = local_alloc %val -> memdesc<#shared>
+//   ... (no modification to %val) ...
+//   // %b is replaced with %a
 static void mergeDuplicateLocalAllocs(triton::FuncOp &funcOp) {
+  // Map from (src, memDescType) to the first alloc op with that signature.
+  // We use a vector of pairs since we need to process allocs in program order.
   SmallVector<ttg::LocalAllocOp> allocs;
   funcOp.walk([&](ttg::LocalAllocOp allocOp) {
-    if (!allocOp.getSrc())
-      return;
-    Operation *srcOp = allocOp.getSrc().getDefiningOp();
-    if (srcOp &&
-        (isa<tt::DescriptorLoadOp>(srcOp) || getConvertedDescriptorLoad(srcOp)))
+    if (allocOp.getSrc())
       allocs.push_back(allocOp);
   });
 
+  // Group allocs by source value and MemDescType.
+  // For each group, check if they can be merged.
   DenseMap<Value, SmallVector<ttg::LocalAllocOp>> allocsBySrc;
   for (auto allocOp : allocs) {
     allocsBySrc[allocOp.getSrc()].push_back(allocOp);
   }
 
   SmallVector<ttg::LocalAllocOp> toErase;
-  DominanceInfo dom(funcOp);
 
   for (auto &[src, allocGroup] : allocsBySrc) {
     if (allocGroup.size() < 2)
@@ -5291,16 +5415,21 @@ static void mergeDuplicateLocalAllocs(triton::FuncOp &funcOp) {
       if (typeGroup.size() < 2)
         continue;
 
+      // Sort by program order (using operation order in the IR).
+      // The first alloc in the group is the "canonical" one.
+      // We check if subsequent allocs can be merged into the first.
+      // For now, we do a simple check: if the source value is not modified
+      // between allocs (i.e., src is defined once and not reassigned).
+      // Since SSA values are immutable, if two allocs have the same src,
+      // the source cannot have been modified between them.
+
       ttg::LocalAllocOp firstAlloc = typeGroup[0];
-      if (hasTransitiveInvalidatingEffect(firstAlloc.getResult()))
-        continue;
       for (size_t i = 1; i < typeGroup.size(); ++i) {
         ttg::LocalAllocOp laterAlloc = typeGroup[i];
-        if (!dom.properlyDominates(firstAlloc.getOperation(),
-                                   laterAlloc.getOperation()) ||
-            !haveCompatibleAllocAttrs(firstAlloc, laterAlloc) ||
-            hasTransitiveInvalidatingEffect(laterAlloc.getResult()))
-          continue;
+
+        // Check dominance: firstAlloc must dominate laterAlloc.
+        // Since we walk in program order, firstAlloc comes before laterAlloc.
+        // We can simply replace laterAlloc's uses with firstAlloc's result.
 
         LLVM_DEBUG({
           LDBG("mergeDuplicateLocalAllocs: merging alloc at "
@@ -5310,12 +5439,6 @@ static void mergeDuplicateLocalAllocs(triton::FuncOp &funcOp) {
           LDBG("  type: " << type);
         });
 
-        SmallVector<AsyncTaskId> taskIds = getAsyncTaskIds(firstAlloc);
-        for (AsyncTaskId taskId : getAsyncTaskIds(laterAlloc)) {
-          if (!llvm::is_contained(taskIds, taskId))
-            taskIds.push_back(taskId);
-        }
-        setAsyncTaskIds(firstAlloc, taskIds);
         laterAlloc.getResult().replaceAllUsesWith(firstAlloc.getResult());
         toErase.push_back(laterAlloc);
       }
@@ -5439,14 +5562,8 @@ void removeRedundantTmemZeroStores(triton::FuncOp funcOp) {
           zeroStoreParentLoop &&
           (zeroStoreParentLoop == mmaParentLoop.getOperation() ||
            zeroStoreParentLoop->isProperAncestor(mmaParentLoop));
-      // The loop is known to run at least once from a tl.assume(hi > lo) on its
-      // bounds. Unlike a loop annotation, that binds to the loop's own bound
-      // SSA values, so it cannot be forwarded onto an inner loop nobody
-      // asserted.
-      bool knownNonEmpty =
-          triton::isLoopTripCountKnownPositive(mmaParentLoop, dominance);
       bool dominatesKnownNonEmptyLoop =
-          knownNonEmpty &&
+          mmaParentLoop->hasAttr("tt.assume_nonempty") &&
           dominance.properlyDominates(zeroStoreOp, mmaParentLoop);
       if (commonOuterLoop || dominatesKnownNonEmptyLoop) {
         LLVM_DEBUG({
@@ -5479,7 +5596,13 @@ static LogicalResult hoistDescriptorLoadBuffers(triton::FuncOp funcOp) {
   SmallVector<ttg::LocalAllocOp> buffers;
   DenseSet<Operation *> seen;
   WalkResult result = funcOp.walk([&](ttnvws::DescriptorLoadOp load) {
-    Value buffer = mlir::getMemDescRoot(load.getResult());
+    Value buffer = load.getResult();
+    while (Operation *def = buffer.getDefiningOp()) {
+      if (!isa<ttg::MemDescIndexOp, ttg::MemDescSubsliceOp, ttg::MemDescTransOp,
+               ttg::MemDescReshapeOp, ttg::MemDescReinterpretOp>(def))
+        break;
+      buffer = def->getOperand(0);
+    }
     auto alloc = buffer.getDefiningOp<ttg::LocalAllocOp>();
     if (!alloc) {
       load.emitError("expected descriptor load destination to be backed by "
@@ -5828,7 +5951,15 @@ static void lowerMultiTaskSubtiledRegions(triton::FuncOp funcOp) {
 
 } // namespace
 
-void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
+static bool hasInnerLoop(LoopLikeOpInterface loop) {
+  bool found = false;
+  loop->walk([&](LoopLikeOpInterface inner) {
+    found |= inner.getOperation() != loop.getOperation();
+  });
+  return found;
+}
+
+LogicalResult doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
   // Step 1: collect all communications between producers and consumers.
   SmallVector<std::unique_ptr<Channel>> channelsOrigin;
   collectAllocChannels(channelsOrigin, funcOp);
@@ -5837,7 +5968,7 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
     channels.push_back(c.get());
   }
   if (channels.empty()) {
-    return;
+    return success();
   }
   SmallVector<Channel *> orderedChannels;
   orderedChannels = channels;
@@ -6002,6 +6133,82 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
     }
   }
 
+  // Collapse an ordered run of single-buffer TMEM channels onto its first
+  // member: the representative absorbs the consumer lists of every later
+  // channel whose endpoints pair up with its own, so the whole run needs one
+  // handshake instead of one per channel. `hasFusableEndpoints` picks the
+  // producer/consumer op kinds a run is made of; `requireSameAlloc`
+  // additionally pins the run to one TMEM allocation. Both 2-CTA fusions below
+  // differ only in those two knobs, so a change to the merge rules applies to
+  // both.
+  auto fuseOrderedTmemChannels =
+      [&](ArrayRef<Channel *> candidates,
+          llvm::function_ref<bool(Channel *)> hasFusableEndpoints,
+          bool requireSameAlloc) {
+        auto isFusable = [&](Channel *ch) {
+          return ch->channelKind == DataChannelKind::TMEMAlloc &&
+                 ch->getNumBuffers() == 1 && hasFusableEndpoints(ch);
+        };
+        for (size_t i = 0; i < candidates.size(); ++i) {
+          Channel *rep = candidates[i];
+          if (mergedChannels.contains(rep) || !isFusable(rep))
+            continue;
+          auto repIt = channelsGroupedByConsumers.find(rep);
+          if (repIt == channelsGroupedByConsumers.end())
+            continue;
+          for (size_t j = i + 1; j < candidates.size(); ++j) {
+            Channel *ch = candidates[j];
+            if (mergedChannels.contains(ch) || !isFusable(ch) ||
+                ch->relation != rep->relation ||
+                (requireSameAlloc && ch->getAllocOp() != rep->getAllocOp()) ||
+                ch->getSrcOp()->getBlock() != rep->getSrcOp()->getBlock() ||
+                ch->getDstOp()->getBlock() != rep->getDstOp()->getBlock())
+              continue;
+            auto chIt = channelsGroupedByConsumers.find(ch);
+            if (chIt == channelsGroupedByConsumers.end())
+              continue;
+            repIt->second.append(chIt->second.begin(), chIt->second.end());
+            channelsGroupedByConsumers.erase(chIt);
+            mergedChannels.insert(ch);
+          }
+        }
+      };
+
+  SmallVector<bool> autoWSFuseFlags = getAutoWSBooleanFlags(
+      funcOp, {kAutoWSFuseFinalStatsKey, kAutoWSFuseAccSlicesKey});
+
+  // The 2-CTA FA forward schedule stores its final softmax sum and maximum in
+  // adjacent slots of one physical TMEM allocation, then loads both in the
+  // default partition.  Their producer and consumer ops differ, so the exact
+  // consumer matching above leaves two token handshakes.  TLX uses one: wait
+  // before the first load, release after the last load, acquire before the
+  // first store, and commit after the last store.  Form the same ordered group
+  // only for opted-in, single-buffer TMEM store/load channels whose endpoints
+  // are in the same blocks and tasks.
+  if (autoWSFuseFlags[0]) {
+    auto isStoreToLoad = [](Channel *ch) {
+      return isa<ttng::TMEMStoreOp>(ch->getSrcOp()) &&
+             isa<ttng::TMEMLoadOp>(ch->getDstOp());
+    };
+    for (auto &group : config.groups)
+      fuseOrderedTmemChannels(group.channels, isStoreToLoad,
+                              /*requireSameAlloc=*/false);
+  }
+
+  // A subtiled accumulator has one MMAv5 producer and one TMEM-load consumer
+  // per slice. The slices share an allocation and advance in lockstep, so a
+  // single completion handshake can cover the ordered producer/consumer
+  // range: completion is attached to the last MMA and the wait is placed
+  // before the first load. This matches TLX's one accumulator barrier per
+  // compute group instead of one pair per slice.
+  if (autoWSFuseFlags[1]) {
+    auto isMmaToLoad = [](Channel *ch) {
+      return isa<ttng::MMAv5OpInterface>(ch->getSrcOp()) &&
+             isa<ttng::TMEMLoadOp>(ch->getDstOp());
+    };
+    fuseOrderedTmemChannels(orderedChannels, isMmaToLoad,
+                            /*requireSameAlloc=*/true);
+  }
   orderedChannels.erase(
       llvm::remove_if(orderedChannels,
                       [&](Channel *ch) { return mergedChannels.count(ch); }),
@@ -6020,7 +6227,7 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
     if (group->channels.empty())
       continue;
     if (group->channels[0]->getNumBuffers() > 1 && !verifyReuseGroup1(group))
-      llvm::report_fatal_error(
+      return funcOp.emitError(
           "SMEM circular reuse group is ill-formed: a multi-buffered reuse "
           "group requires all producers/consumers of its logical buffers to be "
           "in the same basic block");
@@ -6036,6 +6243,7 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
   // rewrites the alloc ops (which would lose the local_store users).
   struct StagingReuseInfo {
     unsigned targetBufferId;
+    unsigned stagingBufferId;
     AsyncTaskId drainedStoreTask;
     Operation *firstStore;
   };
@@ -6070,8 +6278,9 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
            << " but does not have one local_store/drained-store task");
       return;
     }
-    stagingReuseInfos.push_back(
-        {(unsigned)reuseAttr.getInt(), drainedStoreTasks.front(), firstStore});
+    stagingReuseInfos.push_back({(unsigned)reuseAttr.getInt(),
+                                 (unsigned)bufferIdAttr.getInt(),
+                                 drainedStoreTasks.front(), firstStore});
     LDBG("Step 4.5: collected staging reuse: target buffer.id="
          << reuseAttr.getInt() << " firstStore found");
   });
@@ -6125,6 +6334,7 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
   // MUST run BEFORE Step 8 (insertAsyncComm), whose removeTokenfNotUsed cleanup
   // sweep would otherwise free the freshly-created token (it only has uses once
   // the acquire/release below are inserted).
+  DenseSet<int> tokenGuardedIds;
   if (!stagingReuseInfos.empty()) {
     DenseMap<unsigned, Channel *> bufferIdToChannel;
     for (auto *ch : orderedChannels) {
@@ -6160,6 +6370,7 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
     AsyncTaskId loadTask = -1;
     unsigned matched = 0;
     bool consistent = true;
+    SmallVector<int> guardedStagingIds;
     for (auto &info : stagingReuseInfos) {
       auto it = bufferIdToChannel.find(info.targetBufferId);
       if (it == bufferIdToChannel.end() || !it->second->getSrcOp())
@@ -6172,7 +6383,7 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
         continue;
       AsyncTaskId storeTask = info.drainedStoreTask;
       AsyncTaskId lTask = lTaskIds.front();
-      if (matched++ == 0) {
+      if (matched == 0) {
         outerLoop = loop;
         drainedStoreTask = storeTask;
         loadTask = lTask;
@@ -6180,6 +6391,12 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
                  lTask != loadTask) {
         consistent = false;
       }
+      // The single cross-tile token guards every matched pair: both the
+      // target operand buffer the next tile's loads overwrite and the staging
+      // allocation the drained store reads.
+      guardedStagingIds.push_back((int)info.targetBufferId);
+      guardedStagingIds.push_back((int)info.stagingBufferId);
+      ++matched;
     }
 
     if (matched && !consistent) {
@@ -6200,8 +6417,37 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
       Value iterIdx = outerLoop.getSingleInductionVar().value_or(Value());
       if (auto whileOp = dyn_cast<scf::WhileOp>(outerLoop.getOperation()))
         iterIdx = getWhileIterationCounter(whileOp);
-      if (!outerBody || !iterIdx) {
-        LDBG("Step 7.5: could not derive persistent-loop iteration; "
+      // A persistent tile loop whose K loop folded away has no inner loop and
+      // is software-pipelined, so the token ops take the schedule of the ops
+      // they bracket in their own task: the acquire the earliest (stage,
+      // cluster) of the load task, the release the latest of the drained-store
+      // task. Inserted first and last in the body, they precede and follow
+      // every op of that task.
+      bool noInnerLoop = !hasInnerLoop(outerLoop);
+      Operation *acquireStageOp = nullptr, *releaseStageOp = nullptr;
+      bool scheduledLoop = outerBody && noInnerLoop &&
+                           outerLoop->hasAttr(tt::kScheduledMaxStageAttrName);
+      auto schedOf = [](Operation *op) {
+        auto stage = op->getAttrOfType<IntegerAttr>(tt::kLoopStageAttrName);
+        auto cluster = op->getAttrOfType<IntegerAttr>(tt::kLoopClusterAttrName);
+        return std::make_pair(stage.getInt(), cluster ? cluster.getInt() : 0);
+      };
+      if (scheduledLoop) {
+        for (Operation &op : *outerBody) {
+          if (!op.hasAttr(tt::kLoopStageAttrName))
+            continue;
+          auto tasks = getAsyncTaskIds(&op);
+          if (llvm::is_contained(tasks, loadTask) &&
+              (!acquireStageOp || schedOf(&op) < schedOf(acquireStageOp)))
+            acquireStageOp = &op;
+          if (llvm::is_contained(tasks, drainedStoreTask) &&
+              (!releaseStageOp || !(schedOf(&op) < schedOf(releaseStageOp))))
+            releaseStageOp = &op;
+        }
+      }
+      if (!outerBody || !iterIdx ||
+          (scheduledLoop && (!acquireStageOp || !releaseStageOp))) {
+        LDBG("Step 7.5: could not derive persistent-loop iteration or stage; "
              "cross-tile WAR barrier not inserted (unhandled)");
       } else {
         // Create the synthetic reuse token at function entry.
@@ -6223,6 +6469,8 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
         OpBuilderWithAsyncTaskIds acqBuilder(firstBodyOp);
         acqBuilder.setInsertionPoint(firstBodyOp);
         acqBuilder.setAsynTaskIdsFromArray({loadTask});
+        if (acquireStageOp)
+          acqBuilder.setLoopScheduleInfoFromOp(acquireStageOp);
         Location acqLoc = firstBodyOp->getLoc();
         if (auto forOp = dyn_cast<scf::ForOp>(outerLoop.getOperation())) {
           APInt lbVal, stepVal;
@@ -6257,7 +6505,9 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
             getBufferIdxAndPhase(acqBuilder, acqLoc, ivExt, /*numBuffers=*/1);
         acqBuilder.createWithAsyncTaskIds<ttnvws::ProducerAcquireOp>(
             acqLoc, reuseToken, idxPhase.first, idxPhase.second,
-            WSBarrierAttr::forDstTask(ctx, drainedStoreTask).build(ctx));
+            WSBarrierAttr::forDstTask(ctx, drainedStoreTask)
+                .withGuardedBufferIds(ctx, guardedStagingIds)
+                .build(ctx));
 
         // consumer_release at the bottom of the drained-store task, after its
         // TMA store waits have completed.
@@ -6265,22 +6515,55 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
         OpBuilderWithAsyncTaskIds relBuilder(term);
         relBuilder.setInsertionPoint(term);
         relBuilder.setAsynTaskIdsFromArray({drainedStoreTask});
+        if (releaseStageOp)
+          relBuilder.setLoopScheduleInfoFromOp(releaseStageOp);
         Value bufIdx = relBuilder.createWithAsyncTaskIds<arith::ConstantIntOp>(
             term->getLoc(), 0, 32);
+        // With no inner loop, the store-wait reorder can move the last
+        // stores' waits into the next iteration, past this release, so drain
+        // the stores' reads here.
+        if (noInnerLoop)
+          relBuilder.createWithAsyncTaskIds<ttng::TMAStoreWaitOp>(
+              term->getLoc(), /*pendings=*/0, /*read_only=*/true);
         relBuilder.createWithAsyncTaskIds<ttnvws::ConsumerReleaseOp>(
             term->getLoc(), reuseToken, bufIdx,
-            WSBarrierAttr::forDstTask(ctx, loadTask).build(ctx));
+            WSBarrierAttr::forDstTask(ctx, loadTask)
+                .withGuardedBufferIds(ctx, guardedStagingIds)
+                .build(ctx));
+        tokenGuardedIds.insert(guardedStagingIds.begin(),
+                               guardedStagingIds.end());
         LDBG("Step 7.5: inserted cross-tile staging-reuse WAR barrier (load "
              << loadTask << " -> drained store " << drainedStoreTask << ")");
       }
     }
   }
+  // Staging reuse in a loop without an inner loop that no token guards keeps
+  // its own SMEM: mergeStagingReuseIntoHost skips staging without
+  // allocation.reuseTarget. (Loops with an inner loop keep their behavior.)
+  funcOp.walk([&](ttg::LocalAllocOp allocOp) {
+    auto idAttr = allocOp->getAttrOfType<IntegerAttr>("buffer.id");
+    if (!idAttr || !allocOp->hasAttr("allocation.reuseTarget") ||
+        !allocOp->hasAttr("buffer.tmaStaging") ||
+        tokenGuardedIds.contains(idAttr.getInt()))
+      return;
+    for (Operation *user : allocOp.getResult().getUsers()) {
+      if (LoopLikeOpInterface loop = getParentPersistentLoop(user)) {
+        if (!hasInnerLoop(loop)) {
+          LDBG("Step 7.5: dropping unguarded staging reuse of buffer.id="
+               << idAttr.getInt());
+          allocOp->removeAttr("allocation.reuseTarget");
+        }
+        return;
+      }
+    }
+  });
 
   // Step 8: add async communication ops (ProducerAcquire etc). Also lower
   // TMA loads.
-  insertAsyncComm(funcOp, channelsGroupedByConsumers, orderedChannels, tokenMap,
-                  barrierAllocMap, bufferMap, copyOpMap, regionsWithChannels,
-                  &config);
+  if (failed(insertAsyncComm(
+          funcOp, channelsGroupedByConsumers, orderedChannels, tokenMap,
+          barrierAllocMap, bufferMap, copyOpMap, regionsWithChannels, &config)))
+    return failure();
   LLVM_DEBUG({
     LDBG("\n\nwith SyncOps");
     funcOp.dump();
@@ -6297,7 +6580,8 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
 
   foldLocalLoads(funcOp);
   cleanupTmemTokens(funcOp);
-  replaceBufferReuse(funcOp, &config);
+  if (failed(replaceBufferReuse(funcOp, &config)))
+    return failure();
 
   // Realize allocation.reuseTarget annotations from the memory planner:
   // rewrite TMA staging allocs into memdesc_reinterpret views of their
@@ -6316,6 +6600,7 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
     LDBG("\n\nwith specializeRegion");
     funcOp.dump();
   });
+  return success();
 }
 
 #define GEN_PASS_DEF_NVGPUTESTWSCODEPARTITION
@@ -6350,7 +6635,10 @@ public:
         signalPassFailure();
         return;
       }
-      doCodePartition(funcOp, numBuffers);
+      if (failed(doCodePartition(funcOp, numBuffers))) {
+        signalPassFailure();
+        return;
+      }
     }
     // Set NameLoc("accum_cnt") on ForOp block arguments whose corresponding
     // yield operand already has an "accum_cnt" NameLoc. This must be done at
