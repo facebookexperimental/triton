@@ -23,6 +23,39 @@ namespace mlir {
 #define DBGS() (llvm::dbgs() << "[" DEBUG_TYPE "]: ")
 #define LDBG(X) LLVM_DEBUG(DBGS() << X << "\n")
 
+SmallVector<bool> getAutoWSBooleanFlags(triton::FuncOp funcOp,
+                                        ArrayRef<StringRef> keys) {
+  SmallVector<bool> flags(keys.size(), false);
+  unsigned pending = keys.size();
+  if (pending == 0)
+    return flags;
+  funcOp.walk([&](Operation *op) {
+    auto attr = op->getAttrOfType<StringAttr>(tt::kAutoWSAnnotationAttrName);
+    if (!attr)
+      return WalkResult::advance();
+    auto parsed = llvm::json::parse(attr.getValue());
+    if (!parsed) {
+      llvm::consumeError(parsed.takeError());
+      return WalkResult::advance();
+    }
+    auto *object = parsed->getAsObject();
+    if (!object)
+      return WalkResult::advance();
+    for (unsigned i = 0; i < keys.size(); ++i) {
+      if (flags[i] || !object->getBoolean(keys[i]).value_or(false))
+        continue;
+      flags[i] = true;
+      --pending;
+    }
+    return pending == 0 ? WalkResult::interrupt() : WalkResult::advance();
+  });
+  return flags;
+}
+
+bool getAutoWSBooleanFlag(triton::FuncOp funcOp, StringRef key) {
+  return getAutoWSBooleanFlags(funcOp, {key}).front();
+}
+
 void removeWarpSpecMetadata(triton::FuncOp funcOp) {
   // The canonical set of attributes AutoWS stamps on ops/loops. `removeAttr` is
   // a no-op when the attribute is absent, so a single walk over every op
@@ -1403,16 +1436,46 @@ bool verifyReuseGroupCrossPartition(ReuseGroup *group) {
   return !orderReuseGroupChain(group).empty();
 }
 
-// Position of `ch`'s consumer group within `group`, walking the body of the
-// enclosing control region: `theIdx` indexes the body ops that are dstOps of
-// the group's channels, with `targetOccurrence` disambiguating several channels
-// that share one dstOp but belong to different consumer groups.
-static int getReuseGroupPositionInRegion(ReuseGroup *group,
-                                         Operation *parentRegion, Channel *ch) {
+// Returns the (possibly reuse-group staggered) accumulation count for `ch` at
+// `op`: `accumCnt` for the representative channel (or when there is no reuse
+// group), or `accumCnt + theIdx` for a channel at position `theIdx` within its
+// reuse group. This is the raw count from which bufferIdx (% numBuffers) and
+// phase (/ numBuffers & 1) are derived.
+//
+// Note: subtiled-region reuse members no longer flow through here for their
+// staging-buffer slot -- that index (and the shared barrier's bufferIdx/phase)
+// is computed inside the tile body from the op's builtin tileIdx (see
+// insertAsyncComm in WSCodePartition.cpp and docs/SubtileOperator.md).
+static Value
+getStaggeredAccumCnt(OpBuilderWithAsyncTaskIds &builder, Operation *op,
+                     const DenseSet<Operation *> &regionsWithChannels,
+                     ReuseConfig *config, int reuseGroupIdx, Channel *ch) {
+  Value accumCnt =
+      getAccumCount(builder, op, regionsWithChannels, config, reuseGroupIdx);
+  if (reuseGroupIdx < 0)
+    return accumCnt;
+  // op is a user of the channel. accumCnt is the corresponding argument of the
+  // parentForOp.
+  // Go through chList in the parentForOp, assume ch is directly in parentForOp.
+  // FIXME: handle the case where ch is inside in IfOp.
   SmallVector<Operation *> chList;
-  getReuseChannels(group, parentRegion, chList);
+  // The enclosing loop holding the reuse-group channels can be an scf.for or,
+  // for a static persistent while-loop kernel, an scf.while (the channels live
+  // directly in the while's after region). Using getParentOfType<scf::ForOp>()
+  // alone would be null for the while case and crash getReuseChannels.
+  Operation *parentLoop = op->getParentOfType<scf::ForOp>();
+  if (!parentLoop)
+    parentLoop = op->getParentOfType<scf::WhileOp>();
+  getReuseChannels(config->getGroup(reuseGroupIdx), parentLoop, chList);
   assert(chList.size() >= 1);
 
+  // When multiple channels in the reuse group share the same getDstOp() but
+  // belong to different consumer groups (different consumer task IDs or
+  // different full consumer sets), getReuseChannels pushes one chList entry
+  // per channel. We must find the correct entry by counting how many
+  // *distinct consumer groups* with the same getDstOp() appear before ch's
+  // consumer group in the reuse group's channel list.
+  auto *group = config->getGroup(reuseGroupIdx);
   int targetOccurrence = 0;
   SmallVector<Channel *> seenGroups;
   for (auto *grpCh : group->channels) {
@@ -1434,79 +1497,17 @@ static int getReuseGroupPositionInRegion(ReuseGroup *group,
     }
   }
 
-  int vecIdx = 0, matchNum = 0;
+  int vecIdx = 0, theIdx = -1, matchNum = 0;
   for (auto *tCh : chList) {
     if (tCh == ch->getDstOp()) {
-      if (matchNum == targetOccurrence)
-        return vecIdx;
+      if (matchNum == targetOccurrence) {
+        theIdx = vecIdx;
+        break;
+      }
       matchNum++;
     }
     ++vecIdx;
   }
-  return -1;
-}
-
-// Same position, for an `op` with no enclosing control region at all (the
-// epilogue of a non-persistent kernel). getReuseChannels needs a region body to
-// walk and there is none, but `group->channels` is in the same program order
-// that walk would have produced, so the member's position is still well
-// defined. The members must occupy distinct slots even with no iteration to
-// count: they share one circular buffer and one barrier array, so collapsing
-// them onto slot 0 makes the second member arrive on a barrier nobody waits on
-// and the full/empty parity never recovers.
-static int getReuseGroupPositionNoRegion(ReuseGroup *group, Channel *ch) {
-  int pos = 0;
-  SmallVector<Channel *> seenGroups;
-  for (auto *grpCh : group->channels) {
-    if (sameConsumerGroup(grpCh, ch))
-      return pos;
-    bool alreadySeen = false;
-    for (auto *seen : seenGroups) {
-      if (sameConsumerGroup(seen, grpCh)) {
-        alreadySeen = true;
-        break;
-      }
-    }
-    if (!alreadySeen) {
-      seenGroups.push_back(grpCh);
-      ++pos;
-    }
-  }
-  return -1;
-}
-
-// Returns the (possibly reuse-group staggered) accumulation count for `ch` at
-// `op`: `accumCnt` for the representative channel (or when there is no reuse
-// group), or `accumCnt + theIdx` for a channel at position `theIdx` within its
-// reuse group. This is the raw count from which bufferIdx (% numBuffers) and
-// phase (/ numBuffers & 1) are derived.
-//
-// Note: subtiled-region reuse members no longer flow through here for their
-// staging-buffer slot -- that index (and the shared barrier's bufferIdx/phase)
-// is computed inside the tile body from the op's builtin tileIdx (see
-// insertAsyncComm in WSCodePartition.cpp and docs/SubtileOperator.md).
-static Value
-getStaggeredAccumCnt(OpBuilderWithAsyncTaskIds &builder, Operation *op,
-                     const DenseSet<Operation *> &regionsWithChannels,
-                     ReuseConfig *config, int reuseGroupIdx, Channel *ch) {
-  Value accumCnt =
-      getAccumCount(builder, op, regionsWithChannels, config, reuseGroupIdx);
-  if (reuseGroupIdx < 0)
-    return accumCnt;
-  // op is a user of the channel. accumCnt is the corresponding argument of the
-  // enclosing control region. Order reuse members in the nearest control
-  // region so channels directly inside a collective IfOp are not collapsed to
-  // the IfOp entry in an enclosing loop's channel list. An op with no enclosing
-  // region at all (the epilogue of a non-persistent kernel) has no body to
-  // walk, so its position comes from the group's channel order instead.
-  auto *group = config->getGroup(reuseGroupIdx);
-  Operation *parentRegion = op->getParentOp();
-  while (parentRegion &&
-         !isa<scf::ForOp, scf::IfOp, scf::WhileOp>(parentRegion))
-    parentRegion = parentRegion->getParentOp();
-  int theIdx = parentRegion
-                   ? getReuseGroupPositionInRegion(group, parentRegion, ch)
-                   : getReuseGroupPositionNoRegion(group, ch);
   assert(theIdx >= 0);
   // Early-TMA *same-partition* staging buffers (buffer.tmaStaging > 0 AND the
   // channel producer and consumer are in the same warp task): the
@@ -3047,36 +3048,11 @@ handleOperandD(ttng::TMEMAllocOp tmemAllocOp, ttng::MMAv5OpInterface mmaOp,
     if (user->hasAttr("tmem.end"))
       user->removeAttr("tmem.end");
   }
-  // The loop whose body holds the MMA: normally the K loop, but when a single
-  // K iteration folds away, the persistent tile loop, which for CLC is the
-  // warp-specialized scf.while.
-  Operation *loopOp = nullptr;
-  Block *loopBody = nullptr;
-  for (Operation *p = mmaOp->getParentOp(); p && !loopOp;
-       p = p->getParentOp()) {
-    if (auto f = dyn_cast<scf::ForOp>(p)) {
-      loopOp = f;
-      loopBody = f.getBody();
-    } else if (auto w = dyn_cast<scf::WhileOp>(p);
-               w && w->hasAttr(tt::kWarpSpecializeAttrName)) {
-      loopOp = w;
-      loopBody = w.getAfterBody();
-    }
+  auto forOp = mmaOp->getParentOfType<scf::ForOp>();
+  if (!forOp) {
+    return mmaOp->emitError(
+        "handleOperandD: MMA operation is not inside a scf.for loop");
   }
-  if (!loopOp) {
-    return mmaOp->emitError("handleOperandD: MMA operation is not inside a "
-                            "scf.for or scf.while loop");
-  }
-  // scf.while after-region arguments come from scf.condition, not the inits,
-  // so only scf.for iter args are traced to their init value.
-  auto traceToInit = [&](Value v) -> Value {
-    auto forOp = dyn_cast<scf::ForOp>(loopOp);
-    auto ba = dyn_cast<BlockArgument>(v);
-    if (!forOp || !ba || ba.getOwner() != loopBody || ba.getArgNumber() == 0)
-      return v;
-    // Block arg 0 is the induction variable, so iter args start at index 1.
-    return forOp.getInitArgs()[ba.getArgNumber() - 1];
-  };
   // Track multiple producers when channels are skipped (same task IDs).
   // All producers in the vector must share the exact same task IDs.
   SmallVector<Operation *> currentProds;
@@ -3098,7 +3074,9 @@ handleOperandD(ttng::TMEMAllocOp tmemAllocOp, ttng::MMAv5OpInterface mmaOp,
     Value uf = mma.useAccumulator();
     if (!uf)
       return false;
-    uf = traceToInit(uf);
+    if (auto ba = dyn_cast<BlockArgument>(uf))
+      if (ba.getOwner() == forOp.getBody() && ba.getArgNumber() > 0)
+        uf = forOp.getInitArgs()[ba.getArgNumber() - 1];
     if (auto c = uf.getDefiningOp<arith::ConstantOp>()) {
       if (auto b = dyn_cast<BoolAttr>(c.getValue()))
         return !b.getValue();
@@ -3121,7 +3099,7 @@ handleOperandD(ttng::TMEMAllocOp tmemAllocOp, ttng::MMAv5OpInterface mmaOp,
   bool hasBodyChannelLoop = [&]() {
     Operation *firstInBodyLoad = nullptr;
     Operation *firstInBodyStoreOrMma = nullptr;
-    for (Operation &op : loopBody->without_terminator()) {
+    for (Operation &op : forOp.getBody()->without_terminator()) {
       if (!users.count(&op))
         continue;
       if (isa<ttng::TMEMLoadOp>(&op)) {
@@ -3148,7 +3126,7 @@ handleOperandD(ttng::TMEMAllocOp tmemAllocOp, ttng::MMAv5OpInterface mmaOp,
     for (auto user : tmemAllocOp.getResult().getUsers()) {
       if (auto storeOp = dyn_cast<ttng::TMEMStoreOp>(user)) {
         // Check if this store is outside the loop (not nested under forOp)
-        if (!loopOp->isProperAncestor(storeOp)) {
+        if (!forOp->isProperAncestor(storeOp)) {
           currentProds.clear();
           currentProds.push_back(storeOp);
           handledUsers.insert(storeOp);
@@ -3163,7 +3141,7 @@ handleOperandD(ttng::TMEMAllocOp tmemAllocOp, ttng::MMAv5OpInterface mmaOp,
     // gates the gen5's first iteration.
     for (auto user : tmemAllocOp.getResult().getUsers()) {
       if (auto storeOp = dyn_cast<ttng::TMEMStoreOp>(user)) {
-        if (!loopOp->isProperAncestor(storeOp))
+        if (!forOp->isProperAncestor(storeOp))
           handledUsers.insert(storeOp);
       }
     }
@@ -3174,7 +3152,7 @@ handleOperandD(ttng::TMEMAllocOp tmemAllocOp, ttng::MMAv5OpInterface mmaOp,
     });
   }
 
-  for (Operation &op : loopBody->without_terminator()) {
+  for (Operation &op : forOp.getBody()->without_terminator()) {
     if (!users.count(&op))
       continue;
     handledUsers.insert(&op);
@@ -3198,7 +3176,16 @@ handleOperandD(ttng::TMEMAllocOp tmemAllocOp, ttng::MMAv5OpInterface mmaOp,
             // If useAccFlag is a block argument of the loop, trace it back
             // to its init value. Even if useAccFlag may be true, we don't
             // need a producer if useAcc = False for the first iteration.
-            useAccFlag = traceToInit(useAccFlag);
+            if (auto blockArg = dyn_cast<BlockArgument>(useAccFlag)) {
+              if (blockArg.getOwner() == forOp.getBody()) {
+                // Block arg 0 is the induction variable, so iter args start
+                // at index 1.
+                unsigned argNum = blockArg.getArgNumber();
+                if (argNum > 0) {
+                  useAccFlag = forOp.getInitArgs()[argNum - 1];
+                }
+              }
+            }
             if (auto constOp = useAccFlag.getDefiningOp<arith::ConstantOp>()) {
               if (auto boolAttr = dyn_cast<BoolAttr>(constOp.getValue())) {
                 useAccIsFalse = !boolAttr.getValue();
@@ -3728,15 +3715,10 @@ static void createAllocChannel(Operation *allocOp, mlir::DominanceInfo &dom,
           producerTaskId, consumerTaskIds, allocOp, channels.size()));
       channels.back()->srcName = getOutermostNameFromLoc(allocOp->getLoc());
       auto *post = static_cast<AllocChannel *>(channels.back().get());
-      // Fix the regression introduced by 401386fae8: cache only
-      // subtiled-region producers, whose template store survives sibling
-      // channel lowering. Ordinary TMA producers are replaced and erased by
-      // optimizeTMALoads, so caching them would leave a dangling pointer;
-      // getSrcOp() must rediscover their replacement from alloc users.
-      bool isSubtiledProducer =
-          producerOp && (isa<ttng::SubtiledRegionOp>(producerOp) ||
-                         producerOp->getParentOfType<ttng::SubtiledRegionOp>());
-      if (producerOp != allocOp && isSubtiledProducer)
+      // Cache the resolved producer op so getSrcOp() survives a sibling
+      // subtiled-region channel's lowering. Skip the direct alloc-with-src case
+      // (producerOp == allocOp), where getSrcOp() intentionally returns null.
+      if (producerOp != allocOp)
         post->cachedSrcOp = producerOp;
     }
   }
