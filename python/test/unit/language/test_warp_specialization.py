@@ -51,6 +51,39 @@ def _assert_clc_ws_ir(compiled):
     assert ttgir.count("ttng.clc_try_cancel ") == 1
 
 
+@pytest.mark.parametrize("use_meta_ws, use_semaphores, use_nvws_meta, expected", [
+    (False, False, False, "aref"),
+    (False, True, False, "semaphores"),
+    (True, False, False, "meta"),
+    (True, True, False, "meta"),
+    (False, False, True, "meta_nvws"),
+    (False, True, True, "meta_nvws"),
+    (True, False, True, "meta_nvws"),
+    (True, True, True, "meta_nvws"),
+])
+@pytest.mark.skipif(is_hip(), reason="checks NVIDIA compiler pipeline selection")
+@pytest.mark.disable_warmup(reason="checks compiler flags without compiling a kernel")
+def test_warp_specialize_pipeline_flag_precedence(use_meta_ws, use_semaphores, use_nvws_meta, expected):
+    from triton.backends.nvidia.compiler import _select_ws_pipeline
+
+    assert _select_ws_pipeline(100, use_meta_ws, use_semaphores, use_nvws_meta) == expected
+    # SM90 ignores both semaphore flags.
+    assert _select_ws_pipeline(90, use_meta_ws, use_semaphores, use_nvws_meta) == ("meta" if use_meta_ws else "aref")
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="NVWS-meta requires Blackwell")
+def test_warp_specialize_nvws_meta_reject_multi_cta(monkeypatch):
+
+    @triton.jit
+    def kernel(out, n):
+        for i in tl.range(n, warp_specialize=True):
+            tl.store(out + i, i)
+
+    monkeypatch.setenv("TRITON_NVWS_USE_META", "1")
+    with pytest.raises(ValueError, match="num_ctas > 1 is not supported with NVWS-meta AutoWS"):
+        kernel.warmup(torch.int32, 16, num_ctas=2, grid=(1, ))
+
+
 @pytest.mark.skipif(is_hip(), reason="warp specialization is not supported on hip devices")
 @pytest.mark.skipif(not is_hopper_or_blackwell(), reason="Requires Hopper or Blackwell")
 @pytest.mark.disable_warmup(reason="compiles an explicit IR fixture rather than a JIT launch")

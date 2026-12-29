@@ -190,8 +190,8 @@ struct CanonicalizeConvertFromReshape
       return failure();
     // If the layouts are structurally the same, the convert is trivial
     if (isConvertTrivial(convert)) {
-      rewriter.replaceOpWithNewOp<triton::ReshapeOp>(
-          op, op.getType(), convert.getSrc(), op.getEfficientLayout());
+      rewriter.modifyOpInPlace(
+          op, [&]() { op.getSrcMutable().assign(convert.getSrc()); });
       return success();
     }
 
