@@ -634,3 +634,54 @@ def test_autotune_warmup_rep_scope(fresh_knobs, monkeypatch):
 
     assert fresh_knobs.autotuning.warmup == 10
     assert fresh_knobs.autotuning.rep == 40
+
+
+def _ptxas_entry_log(registers, spill_bytes):
+    return ("ptxas info    : Compiling entry function 'kernel' for 'sm_90a'\n"
+            "ptxas info    : Function properties for kernel\n"
+            f"    5056 bytes stack frame, {spill_bytes} bytes spill stores, {spill_bytes} bytes spill loads\n"
+            f"ptxas info    : Used {registers} registers, used 0 barriers, 584 bytes cmem[0]\n")
+
+
+def _ptxas_callee_report(spill_bytes):
+    return ("ptxas info    : Function properties for noinline_callee\n"
+            f"    256 bytes stack frame, {spill_bytes} bytes spill stores, {spill_bytes} bytes spill loads\n")
+
+
+@pytest.mark.parametrize("log, extra, expected", [
+    pytest.param(_ptxas_entry_log(32, 4980), [], ["--regAllocOptLevel=2"], id="squeezed-and-spilling"),
+    pytest.param(_ptxas_entry_log(32, 0), [], [], id="squeezed-without-spills"),
+    pytest.param(_ptxas_entry_log(255, 104), [], [], id="spilling-with-more-registers"),
+    pytest.param(_ptxas_entry_log(32, 0) + _ptxas_callee_report(240), [], [], id="only-a-callee-spills"),
+    pytest.param(_ptxas_entry_log(32, 4980), ["--regAllocOptLevel=4"], [], id="explicit-level"),
+    pytest.param("", [], [], id="no-entry-report"),
+])
+def test_ptxas_spill_reg_alloc_workaround(log, extra, expected):
+    from triton.backends.nvidia.compiler import ptxas_spill_reg_alloc_workaround
+
+    assert ptxas_spill_reg_alloc_workaround(log, extra) == expected
+
+
+@pytest.mark.parametrize("registers, spill_bytes, reassembled", [
+    pytest.param(32, 4980, True, id="squeezed-and-spilling"),
+    pytest.param(64, 4980, False, id="spilling-with-more-registers"),
+])
+def test_make_cubin_reassembles_squeezed_spilling_kernel(monkeypatch, registers, spill_bytes, reassembled):
+    from types import SimpleNamespace
+
+    from triton.backends.nvidia import compiler as cuda_compiler
+
+    calls = []
+
+    def assemble(argv, *, stderr, **kwargs):
+        calls.append(argv)
+        Path(stderr.name).write_text(_ptxas_entry_log(registers, 0 if len(calls) == 2 else spill_bytes))
+        Path(argv[-1]).write_bytes(b"default" if len(calls) == 1 else b"regAllocOptLevel=2")
+
+    monkeypatch.setattr(cuda_compiler, "get_ptxas", lambda arch: SimpleNamespace(path="ptxas", version="13.3"))
+    monkeypatch.setattr(cuda_compiler.subprocess, "run", assemble)
+    backend = cuda_compiler.CUDABackend(GPUTarget("cuda", 90, 32))
+    opt = SimpleNamespace(ptx_options=None, enable_fp_fusion=True, instrumentation_mode="")
+    cubin = backend.make_cubin("// ptx", {}, opt, 90)
+    assert [("--regAllocOptLevel=2" in argv) for argv in calls] == ([False, True] if reassembled else [False])
+    assert cubin == (b"regAllocOptLevel=2" if reassembled else b"default")
