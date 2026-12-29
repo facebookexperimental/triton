@@ -1017,6 +1017,33 @@ public:
 };
 } // namespace
 
+// The checks BlockedToMMAv5 / ScaledBlockedToMMAv5 make, without the remarks
+// getMMAVersionSafe emits.
+bool lowersToTcgen05MMA(Operation *op, int computeCapability) {
+  if (computeCapability < 100 || computeCapability >= 120)
+    return false;
+  if (auto dotOp = dyn_cast<DotOp>(op)) {
+    if (isUnsupportedMMAv5Int8Dot(computeCapability, dotOp) ||
+        !supportMMA(dotOp, 5))
+      return false;
+    return std::min(computeOrigBitWidth(dotOp.getA()),
+                    computeOrigBitWidth(dotOp.getB())) < 32 ||
+           dotOp.getInputPrecision() == InputPrecision::TF32;
+  }
+  if (auto scaledOp = dyn_cast<DotScaledOp>(op)) {
+    if (!scaledOp.getAScale() || !scaledOp.getBScale())
+      return false;
+    int numWarps = lookupNumWarps(op);
+    if (numWarps != 4 && numWarps != 8)
+      return false;
+    RankedTensorType retType = scaledOp.getType();
+    auto shape = retType.getEncoding() ? getShapePerCTA(retType)
+                                       : to_vector(retType.getShape());
+    return shape[0] >= 128 && shape[1] >= 16;
+  }
+  return false;
+}
+
 static Value promoteOperand(OpBuilder &builder, Location loc, Value operand,
                             Type promotedType) {
   Type tensorPromotedType = cast<RankedTensorType>(operand.getType())
