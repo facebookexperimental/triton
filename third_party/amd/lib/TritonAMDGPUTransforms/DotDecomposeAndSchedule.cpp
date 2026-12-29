@@ -775,9 +775,9 @@ lowerLoadToStagedCopy(scf::ForOp forOp, triton::LoadOp ld,
   triton::gpu::SharedEncodingTrait sharedEnc;
   if (auto dotOpEnc = loadDotOperandEnc(ld)) {
     auto srcTOM = cast<triton::gpu::TensorOrMemDesc>(ld.getType());
-    sharedEnc = composePaddedLayout(targetFeatures, dotOpEnc.getOpIdx(),
-                                    dotOpEnc.getKWidth(), srcTOM, sharedOrder,
-                                    dotOpEnc, /*useAsyncCopy=*/true);
+    sharedEnc =
+        composePaddedLayout(targetFeatures, dotOpEnc.getOpIdx(), srcTOM,
+                            sharedOrder, dotOpEnc, /*useAsyncCopy=*/true);
     if (!sharedEnc)
       sharedEnc = triton::gpu::SwizzledSharedEncodingAttr::get(
           ctx, dotOpEnc, ty.getShape(), sharedOrder, cga, bitWidth,
