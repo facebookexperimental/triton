@@ -196,7 +196,6 @@ struct NVGPUWSTMAStoreLoweringPass
 static constexpr const char *kCanRotateByBufferCount =
     "can_rotate_by_buffer_count";
 static constexpr const char *kCLCPersistentLoop = "ttg.clc_persistent";
-static constexpr const char *kPlannedPendingCount = "planned_pending_count";
 
 static bool isTMAStoreLikeOp(Operation *op) {
   return isa<ttng::AsyncTMACopyLocalToGlobalOp, ttng::AsyncTMAReduceOp>(op);
@@ -303,6 +302,17 @@ static bool sameMemDescValue(Value lhs, Value rhs) {
   return true;
 }
 
+static Value findMemDescBase(Value value) {
+  while (Operation *def = value.getDefiningOp()) {
+    if (!isa<ttg::MemDescIndexOp, ttg::MemDescSubsliceOp,
+             ttg::MemDescReinterpretOp, ttg::MemDescTransOp,
+             ttg::MemDescReshapeOp>(def))
+      break;
+    value = def->getOperand(0);
+  }
+  return value;
+}
+
 // Only a distinct local allocation proves two memory descriptors cannot
 // overlap. A block argument does not: two memdesc arguments of the same
 // function, or two loop iter args, may both be views of one allocation.
@@ -314,8 +324,8 @@ static bool isKnownMemDescBase(Value value) {
 }
 
 static bool memDescMayAlias(Value lhs, Value rhs) {
-  Value lhsBase = mlir::getMemDescRoot(lhs);
-  Value rhsBase = mlir::getMemDescRoot(rhs);
+  Value lhsBase = findMemDescBase(lhs);
+  Value rhsBase = findMemDescBase(rhs);
   if (lhsBase == rhsBase)
     return true;
   return !(isKnownMemDescBase(lhsBase) && isKnownMemDescBase(rhsBase));
@@ -456,14 +466,14 @@ void doValidateTMAStoreAnnotations(triton::FuncOp funcOp) {
     auto *tmaOp = getDefiningTMAStoreOp(waitOp, buffer);
     if (!tmaOp) {
       waitOp->removeAttr(kCanRotateByBufferCount);
-      waitOp->removeAttr(kPlannedPendingCount);
+      waitOp->removeAttr(ttng::kPlannedPendingCount);
       return;
     }
 
     auto allocOp = buffer.getDefiningOp<ttg::LocalAllocOp>();
     if (!allocOp) {
       waitOp->removeAttr(kCanRotateByBufferCount);
-      waitOp->removeAttr(kPlannedPendingCount);
+      waitOp->removeAttr(ttng::kPlannedPendingCount);
       return;
     }
   });
@@ -535,7 +545,7 @@ void doTMAStoreWaitReorder(triton::FuncOp funcOp) {
   SmallVector<std::pair<scf::WhileOp, Attribute>> whileDrains;
   funcOp.walk([&](ttng::TMAStoreTokenWaitOp waitOp) {
     if (waitOp->hasAttr(kCanRotateByBufferCount))
-      waitOp->removeAttr(kPlannedPendingCount);
+      waitOp->removeAttr(ttng::kPlannedPendingCount);
 
     Operation *parentLoop = waitOp->getParentOfType<LoopLikeOpInterface>();
     auto whileOp = dyn_cast_or_null<scf::WhileOp>(parentLoop);
@@ -549,9 +559,7 @@ void doTMAStoreWaitReorder(triton::FuncOp funcOp) {
     auto rotateBy = waitOp->getAttrOfType<IntegerAttr>(kCanRotateByBufferCount);
     if (!rotateBy || rotateBy.getInt() <= 0)
       return;
-    waitOp->setAttr(kPlannedPendingCount,
-                    IntegerAttr::get(IntegerType::get(funcOp.getContext(), 32),
-                                     rotateBy.getInt() - 1));
+    waitOp.trySetPlannedPendingCount(rotateBy.getInt() - 1);
     if (rotateBy.getInt() == 1)
       return;
     Attribute taskIds = waitOp->getAttr(kAsyncTaskIdAttrName);
@@ -686,7 +694,7 @@ void doTMAStoreWaitReorder(triton::FuncOp funcOp) {
       if (!attr)
         continue;
       int k = attr.getInt();
-      waitOp->removeAttr(kPlannedPendingCount);
+      waitOp->removeAttr(ttng::kPlannedPendingCount);
 
       // Find the defining TMA store op.
       Value buffer;
@@ -827,9 +835,7 @@ void doTMAStoreWaitReorder(triton::FuncOp funcOp) {
 
       if (!erasedWait) {
         waitOp->removeAttr(kCanRotateByBufferCount);
-        waitOp->setAttr(
-            kPlannedPendingCount,
-            IntegerAttr::get(IntegerType::get(funcOp.getContext(), 32), k - 1));
+        waitOp.trySetPlannedPendingCount(k - 1);
       }
       changed = true;
     }
@@ -1070,7 +1076,8 @@ computePendingsFromToken(Value token, ttng::TMAStoreTokenWaitOp waitOp,
 // pendings = number of TMA store-like ops issued after the token's defining
 // store and before this wait, in program execution order.
 static int computePendings(ttng::TMAStoreTokenWaitOp waitOp) {
-  if (auto planned = waitOp->getAttrOfType<IntegerAttr>(kPlannedPendingCount))
+  if (auto planned =
+          waitOp->getAttrOfType<IntegerAttr>(ttng::kPlannedPendingCount))
     return planned.getInt();
 
   ConditionContext context = getConditionContext(waitOp);
