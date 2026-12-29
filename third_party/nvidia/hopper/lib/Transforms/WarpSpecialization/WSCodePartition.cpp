@@ -2464,7 +2464,7 @@ void replaceBufferReuse(triton::FuncOp funcOp, ReuseConfig *config) {
 // Lower producers for channels. Here channels are grouped in
 // "channelsGroupedByConsumers". tokenMap tracks the set of tokens for each
 // channel.
-void insertAsyncComm(
+LogicalResult insertAsyncComm(
     triton::FuncOp funcOp,
     const DenseMap<Channel *, SmallVector<Channel *>>
         &channelsGroupedByConsumers,
@@ -4620,10 +4620,11 @@ void insertAsyncComm(
               funcOp.getContext(), masterChannel->relation.first,
               WSBarrierAttr::kDirectionForward)
               .build(funcOp.getContext());
-      optimizeTMALoads(builder, tmaLoads, *commChannel.producerBarrier,
-                       bufferIdx, bufferIdx, phase, tmaHeadProducer,
-                       headConsumer, consumerWaitPoint,
-                       additionalConsumerTaskIds, waitConstraints);
+      if (failed(optimizeTMALoads(
+              builder, tmaLoads, *commChannel.producerBarrier, bufferIdx,
+              bufferIdx, phase, tmaHeadProducer, headConsumer,
+              consumerWaitPoint, additionalConsumerTaskIds, waitConstraints)))
+        return failure();
     }
   }
 
@@ -4672,6 +4673,7 @@ void insertAsyncComm(
     for (auto &token : commChannel.second.tokens)
       removeTokenfNotUsed(token.second);
   }
+  return success();
 }
 
 void foldLocalLoads(triton::FuncOp funcOp) {
@@ -5441,7 +5443,7 @@ static void lowerMultiTaskSubtiledRegions(triton::FuncOp funcOp) {
 
 } // namespace
 
-void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
+LogicalResult doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
   // Step 1: collect all communications between producers and consumers.
   SmallVector<std::unique_ptr<Channel>> channelsOrigin;
   collectAllocChannels(channelsOrigin, funcOp);
@@ -5450,7 +5452,7 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
     channels.push_back(c.get());
   }
   if (channels.empty()) {
-    return;
+    return success();
   }
   SmallVector<Channel *> orderedChannels;
   orderedChannels = channels;
@@ -5890,9 +5892,10 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
 
   // Step 8: add async communication ops (ProducerAcquire etc). Also lower
   // TMA loads.
-  insertAsyncComm(funcOp, channelsGroupedByConsumers, orderedChannels, tokenMap,
-                  barrierAllocMap, bufferMap, copyOpMap, regionsWithChannels,
-                  &config);
+  if (failed(insertAsyncComm(
+          funcOp, channelsGroupedByConsumers, orderedChannels, tokenMap,
+          barrierAllocMap, bufferMap, copyOpMap, regionsWithChannels, &config)))
+    return failure();
   LLVM_DEBUG({
     LDBG("\n\nwith SyncOps");
     funcOp.dump();
@@ -5928,6 +5931,7 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
     LDBG("\n\nwith specializeRegion");
     funcOp.dump();
   });
+  return success();
 }
 
 #define GEN_PASS_DEF_NVGPUTESTWSCODEPARTITION
@@ -5962,7 +5966,10 @@ public:
         signalPassFailure();
         return;
       }
-      doCodePartition(funcOp, numBuffers);
+      if (failed(doCodePartition(funcOp, numBuffers))) {
+        signalPassFailure();
+        return;
+      }
     }
     // Set NameLoc("accum_cnt") on ForOp block arguments whose corresponding
     // yield operand already has an "accum_cnt" NameLoc. This must be done at
