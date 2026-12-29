@@ -7,6 +7,7 @@
 #include "triton/Analysis/AxisInfo.h"
 #include "triton/Dialect/TritonGPU/Transforms/PipelineExpander.h"
 #include "llvm/ADT/ArrayRef.h"
+#include <cstdint>
 #include <list>
 #include <vector>
 
@@ -40,7 +41,7 @@ bool pipelineTMAStores(scf::ForOp forOp);
 /// ops.
 // TODO: this should be included as part of the pipeline but currently the wgmma
 // wait modeling is problematic.
-void asyncLaunchDots(scf::ForOp forOp);
+void asyncLaunchDots(scf::ForOp forOp, int32_t ptxVersion = 80);
 
 /// Post process the pipelined loop by updating the wait ops with the right
 /// number of groups in flight.
@@ -131,10 +132,6 @@ public:
   void erase(Operation *op) { opToStageAndCluster.erase(op); }
 
   int count(Operation *op) const { return opToStageAndCluster.count(op); }
-
-  bool contains(Operation *op) const {
-    return opToStageAndCluster.contains(op);
-  }
 
   std::pair<int, Cluster> operator[](Operation *op) {
     return opToStageAndCluster[op];
