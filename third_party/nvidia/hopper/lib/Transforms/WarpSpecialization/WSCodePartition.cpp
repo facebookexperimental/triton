@@ -4534,8 +4534,12 @@ LogicalResult insertAsyncComm(
             matchPattern(yield.getOperand(iterArgIdx), m_One()))
           useAccumulatorFlag = candidate;
       });
-      assert(useAccumulatorFlag &&
-             "expected a loop-carried MMA useAccumulator flag");
+      // A wrong phase here is a silent wrong answer, so these are compile
+      // errors in release builds too.
+      if (!useAccumulatorFlag)
+        llvm::report_fatal_error(
+            "whole-overwrite TMEM reuse: no loop-carried MMA useAccumulator "
+            "flag to reconstruct the sibling's phase from");
 
       DenseSet<Value> emittedInnerBarriers;
       DenseSet<Value> emittedInnerTokens;
@@ -4549,12 +4553,11 @@ LogicalResult insertAsyncComm(
             sibProducer->getAttrOfType<IntegerAttr>(tt::kLoopStageAttrName);
         auto ownerStage =
             headProducer->getAttrOfType<IntegerAttr>(tt::kLoopStageAttrName);
-        assert(siblingStage && ownerStage &&
-               "inner whole-overwrite reuse requires a scheduled loop");
-        int64_t stageOffset = siblingStage.getInt() - ownerStage.getInt();
-        assert(stageOffset == 1 &&
-               "stage-local phase reconstruction requires the sibling one "
-               "stage after its owner");
+        if (!siblingStage || !ownerStage ||
+            siblingStage.getInt() - ownerStage.getInt() != 1)
+          llvm::report_fatal_error(
+              "whole-overwrite TMEM reuse: the sibling must be scheduled "
+              "exactly one stage after its owner");
 
         builder.setAsynTaskIdsFromArray(masterChannel->relation.first);
         builder.setInsertionPoint(headProducer);
