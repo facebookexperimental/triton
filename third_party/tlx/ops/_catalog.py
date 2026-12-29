@@ -55,6 +55,7 @@ class OpSpec:
     supports_router_out: bool = False  # norm_residual_norm: the impl takes router_out=
     supports_pre_norm_bf16: bool = False  # muse_decode_monokernel: the impl takes pre_norm_bf16= (the final norm)
     launch_plan_impl: Optional[str] = None  # "module:attr" returning a LaunchPlan, where one exists
+    supports_kv_qparams: bool = False  # paged_attention_prefill: the impl takes kv_qparams= (FP8 qparam pages)
 
     def __str__(self) -> str:
         return f"{self.op}/{self.arch} ({self.variant})"
@@ -1203,7 +1204,8 @@ CATALOG: tuple[OpSpec, ...] = (
         variant="tlx_wmma",
         impl="triton.tlx.ops.kernels.paged_prefill.gfx1250:paged_attention_prefill",
         dtypes=_BF16,
-        accepts=lambda d: d["HEAD_DIM"] == 64 and d["GROUP"] == 8,
+        accepts=lambda d: d["HEAD_DIM"] in (64, 128) and d["GROUP"] == 8,
+        supports_kv_qparams=True,
     ),
     OpSpec(
         op="paged_attention_decode_workspace",
