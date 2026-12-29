@@ -1,6 +1,6 @@
 // RUN: triton-opt %s -tritongpu-assign-latencies='num-stages=3 use-meta-ws=true' -tritongpu-schedule-loops='num-stages=3 use-meta-ws=true' | FileCheck %s --check-prefix=SCHEDULE
-// UNSUPPORTED: true
-// Fails on release/3.8.x; XFAILed on top of the stack.
+// XFAIL: *
+// XFAIL reason: pipeliner: needs main's AssignLatencies (lhs/rhs buffer depth)
 
 #acc_layout = #ttg.blocked<{sizePerThread = [1, 128], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
 #oper_layout = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [2, 2], order = [1, 0]}>
