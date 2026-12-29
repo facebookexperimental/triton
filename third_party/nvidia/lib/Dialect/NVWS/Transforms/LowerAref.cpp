@@ -685,7 +685,17 @@ void multiBufferAref(const SmallVector<ArefCreateOp> &arefOps, int numStages) {
     for (auto opnd : arefOp.getOperands()) {
       if (!opnd.getDefiningOp() || isa<TMEMAllocOp>(opnd.getDefiningOp())) {
         eligible = false;
+        continue;
       }
+      // TMA slots must be 128-byte aligned; keep a misaligned aref single.
+      auto bufTy = dyn_cast<MemDescType>(opnd.getType());
+      if (!bufTy || !bufTy.getElementType().isIntOrFloat())
+        continue;
+      int64_t bits = bufTy.getElementType().getIntOrFloatBitWidth();
+      for (int64_t d : bufTy.getShape())
+        bits *= d;
+      if (bits % (128 * 8) != 0)
+        eligible = false;
     }
 
     if (!eligible) {
