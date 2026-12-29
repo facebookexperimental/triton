@@ -1,5 +1,7 @@
-// RUN: triton-opt %s -split-input-file -allow-unregistered-dialect -triton-nvidia-gpu-clc-hoist | FileCheck %s
-// RUN: env TRITON_CLC_LATE_ISSUE_MIN_K_STEPS=0 triton-opt %s -split-input-file -allow-unregistered-dialect -triton-nvidia-gpu-clc-hoist | FileCheck %s --check-prefix=ALWAYS
+// RUN: env TRITON_USE_META_WS=1 triton-opt %s -split-input-file -allow-unregistered-dialect -triton-nvidia-gpu-clc-hoist | FileCheck %s
+// release/3.8.x: without Meta autoWS the claim always stays at the tile top.
+// RUN: triton-opt %s -split-input-file -allow-unregistered-dialect -triton-nvidia-gpu-clc-hoist | FileCheck %s --check-prefix=ALWAYS
+// RUN: env TRITON_USE_META_WS=1 TRITON_CLC_LATE_ISSUE_MIN_K_STEPS=0 triton-opt %s -split-input-file -allow-unregistered-dialect -triton-nvidia-gpu-clc-hoist | FileCheck %s --check-prefix=ALWAYS
 
 // The CLC claim moves to the top of the persistent loop body, so its round trip
 // overlaps the tile, unless the loop is warp-specialized and the tile's K loop
