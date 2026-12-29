@@ -147,6 +147,7 @@ enum class OpCategory {
   MemDescView,   // Memory descriptor views
   EpilogueStore, // Descriptor stores
   TMAReduction,  // TMA reduction operations
+  Relay,         // One-warp 2-CTA DSMEM completion relay
   DataPartition, // Ops exclusive to one MMA's slice
   Correction,    // Cross-iteration MMA users
   Default        // Everything else
@@ -168,6 +169,8 @@ static llvm::StringRef toString(OpCategory category) {
     return "EpilogueStore";
   case OpCategory::TMAReduction:
     return "TMAReduction";
+  case OpCategory::Relay:
+    return "Relay";
   case OpCategory::Correction:
     return "Correction";
   case OpCategory::DataPartition:
@@ -342,6 +345,7 @@ struct PartitionLayout {
   Partition *loadPartition = nullptr;
   Partition *epiloguePartition = nullptr;
   Partition *epilogueStorePartition = nullptr;
+  Partition *relayPartition = nullptr;
   Partition *defaultPartition = nullptr; // computed alias
   SmallVector<Partition *, 2> computationPartitions;
 
@@ -418,6 +422,7 @@ public:
     categorizeMMAs();
     categorizeEpilogueStores();
     categorizeTMAReductions();
+    categorizeRelays();
     categorizeCorrectionOps(); // Before DataPartition to prevent stealing
     categorizeDataPartitionOps();
   }
@@ -445,13 +450,34 @@ public:
         mmas, [](Operation *op) { return isa<ttng::MMAv5OpInterface>(op); });
   }
 
+  /// True when the WS loop nest contains a register tt.dot (e.g. mma.sync at
+  /// BLOCK_M=32) and no MMA that `mmas` tracks (MMAv5 / WarpGroupDot).
+  bool hasUntrackedRegisterDot() const {
+    if (!mmas.empty())
+      return false;
+    // Copy the lightweight op handle: walk() is non-const but this method is.
+    LoopLikeOpInterface loop = mainLoop;
+    return loop->walk([](triton::DotOp) { return WalkResult::interrupt(); })
+        .wasInterrupted();
+  }
+
   /// True when the WS loop has no MMA but contains an in-register reduction
   /// (tt.reduce). This anchors the no-MMA reduction-kernel path (RMS norm,
   /// LayerNorm, softmax-only) where there is neither an MMA nor a TMA-atomic
   /// reduce to drive a compute partition. Any triton::ReduceOp
   /// (tl.sum/max/min/argmax/...) counts; the walk covers nested loops.
-  bool hasComputeAnchorNoMMA() const {
+  ///
+  /// A register tt.dot is an MMA that `mmas` does not track. When a separate
+  /// epilogue partition will be created (`createsEpiloguePartition`), the
+  /// reduction layout would put the dot in "reduction" but the K loop carrying
+  /// its accumulator in "epilogue", so the anchor is off and the kernel gets
+  /// the plain register-GEMM layout. Without an epilogue partition the
+  /// reduction partition holds the dot, its K loop and the epilogue together,
+  /// which is coherent, so the anchor stays on.
+  bool hasComputeAnchorNoMMA(bool createsEpiloguePartition) const {
     if (!mmas.empty())
+      return false;
+    if (createsEpiloguePartition && hasUntrackedRegisterDot())
       return false;
     // Copy the lightweight op handle: walk() is non-const but this method is.
     LoopLikeOpInterface loop = mainLoop;
@@ -498,10 +524,11 @@ public:
 
     // Group ops by category in deterministic order
     constexpr OpCategory categoryOrder[] = {
-        OpCategory::MMA,           OpCategory::Load,
-        OpCategory::MemDescView,   OpCategory::EpilogueStore,
-        OpCategory::TMAReduction,  OpCategory::Correction,
-        OpCategory::DataPartition, OpCategory::Default};
+        OpCategory::MMA,          OpCategory::Load,
+        OpCategory::MemDescView,  OpCategory::EpilogueStore,
+        OpCategory::TMAReduction, OpCategory::Correction,
+        OpCategory::Relay,        OpCategory::DataPartition,
+        OpCategory::Default};
 
     for (OpCategory cat : categoryOrder) {
       SmallVector<const CategorizedOp *> ops;
@@ -975,6 +1002,12 @@ private:
     }
   }
 
+  void categorizeRelays() {
+    getLoopBodyRegion(mainLoop).walk([&](ttng::TwoCTAPeerRelayOp relay) {
+      addCategorizedOp(relay, OpCategory::Relay);
+    });
+  }
+
   void addCategorizedOp(Operation *op, OpCategory cat,
                         unsigned dataPartitionId = 0,
                         Operation *parentMMA = nullptr) {
@@ -1000,6 +1033,25 @@ private:
   unsigned dataPartitionFactor = 1;
 };
 
+/// True when createPartitionLayout will create a separate (non-store)
+/// "epilogue" partition for this loop.
+static bool createsEpiloguePartition(const OpCategorizer &categorizer,
+                                     const SchedulingOptions &options) {
+  if (options.mergeEpilogue || options.mergeEpilogueToComputation)
+    return false;
+  bool hasEpilogue =
+      !categorizer.getOpsInCategory(OpCategory::EpilogueStore).empty();
+  // A post-loop TMEM read with nothing else to take it needs an epilogue
+  // partition; left unscheduled it lands in the gemm task. No compute-anchor
+  // check is needed: hasComputeAnchorNoMMA() is false whenever hasMMAv5().
+  bool hasPostLoopTMemEpilogue =
+      !hasEpilogue &&
+      categorizer.getOpsInCategory(OpCategory::Correction).empty() &&
+      categorizer.getOpsInCategory(OpCategory::TMAReduction).empty() &&
+      categorizer.hasMMAv5() && categorizer.hasPostLoopTMemRead();
+  return hasEpilogue || hasPostLoopTMemEpilogue;
+}
+
 /// Create partitions based on the categorizer results and scheduling options.
 /// This replaces the old template system (UnifiedFATemplate, GEMMTemplate,
 /// selectTemplate).
@@ -1015,12 +1067,14 @@ static PartitionLayout createPartitionLayout(PartitionSet &schedule,
       !categorizer.getOpsInCategory(OpCategory::TMAReduction).empty();
   bool hasEpilogue =
       !categorizer.getOpsInCategory(OpCategory::EpilogueStore).empty();
+  bool hasRelay = !categorizer.getOpsInCategory(OpCategory::Relay).empty();
   bool hasMMAv5 = categorizer.hasMMAv5();
   // No-MMA reduction kernels (RMS norm / LayerNorm / softmax-only): no MMA and
   // no TMA-atomic reduce, but an in-register tt.reduce. These need a reduction
   // (default) partition to hold the tensor compute. Gated to the no-MMA case so
   // MMA kernels are unaffected.
-  bool hasComputeAnchor = categorizer.hasComputeAnchorNoMMA();
+  bool hasComputeAnchor = categorizer.hasComputeAnchorNoMMA(
+      createsEpiloguePartition(categorizer, options));
 
   LLVM_DEBUG(llvm::dbgs() << "[partition-layout] dpFactor=" << dpFactor
                           << ", hasCorrection=" << hasCorrection
@@ -1049,15 +1103,8 @@ static PartitionLayout createPartitionLayout(PartitionSet &schedule,
     layout.gemmPartition->setType("gemm");
   }
 
-  // A post-loop TMEM read with nothing else to take it needs an epilogue
-  // partition; left unscheduled it lands in the gemm task.
-  bool hasPostLoopTMemEpilogue = !hasEpilogue && !hasCorrection &&
-                                 !hasReduction && !hasComputeAnchor &&
-                                 hasMMAv5 && categorizer.hasPostLoopTMemRead();
-
   // Epilogue partition: for non-store epilogue ops when not merging.
-  if ((hasEpilogue || hasPostLoopTMemEpilogue) && !options.mergeEpilogue &&
-      !options.mergeEpilogueToComputation) {
+  if (createsEpiloguePartition(categorizer, options)) {
     layout.epiloguePartition = schedule.addPartition(0);
     layout.epiloguePartition->setType("epilogue");
   }
@@ -1068,6 +1115,11 @@ static PartitionLayout createPartitionLayout(PartitionSet &schedule,
   if (options.separateEpilogueStore && hasEpilogue && !deferLoadPartition) {
     layout.epilogueStorePartition = schedule.addPartition(0);
     layout.epilogueStorePartition->setType("epilogue_store");
+  }
+
+  if (hasRelay) {
+    layout.relayPartition = schedule.addPartition(0);
+    layout.relayPartition->setType("relay");
   }
 
   // Load partition: created last so it gets the highest partition index,
@@ -1526,6 +1578,28 @@ getInitialSchedule(LoopLikeOpInterface mainLoop,
   if (useHopperDpSchedule)
     localSchedOpts.mergeEpilogueToComputation = true;
 
+  // A TMA reduce creates the reduction partition by itself (`hasReduction`),
+  // so with a register tt.dot and a separate epilogue partition the dot and
+  // its K loop land in "reduction" while the epilogue reading the accumulator
+  // lands in "epilogue", and code partitioning has no channel for that loop
+  // result. Leave such a loop unspecialized. Without an epilogue partition
+  // (merge_epilogue / merge_epilogue_to_computation, or a pointer tt.store
+  // epilogue) "reduction" holds all of it and the loop still specializes.
+  //
+  // Returning nullopt leaves the loop without partitions. That is only a clean
+  // bail-out while this is the function's only WS loop: the no-partition gate
+  // in WarpSpecialization.cpp (partition-scheduler bug #22) checks the whole
+  // function, so it does not fire when another WS loop in the same function
+  // did get partitions.
+  bool createsEpilogue = createsEpiloguePartition(categorizer, localSchedOpts);
+  if (!categorizer.getOpsInCategory(OpCategory::TMAReduction).empty() &&
+      createsEpilogue && categorizer.hasUntrackedRegisterDot()) {
+    LLVM_DEBUG(llvm::dbgs() << "[tritongpu-partition-scheduling] register "
+                               "tt.dot with a TMA reduce and an epilogue "
+                               "partition: not specializing\n");
+    return std::nullopt;
+  }
+
   //===--------------------------------------------------------------------===//
   // Phase 2: Create partition layout using tuning knobs
   //===--------------------------------------------------------------------===//
@@ -1622,6 +1696,9 @@ getInitialSchedule(LoopLikeOpInterface mainLoop,
   Partition *epiloguePartition = layout.epiloguePartition;
   Partition *correctionPartition = layout.correctionPartition;
   Partition *reductionPartition = layout.reductionPartition;
+
+  for (const auto &catOp : categorizer.getOpsInCategory(OpCategory::Relay))
+    tryScheduleOp(layout.relayPartition, catOp.op);
 
   // For backward compatibility: use default as fallback
   if (!correctionPartition)
@@ -2177,8 +2254,31 @@ getInitialSchedule(LoopLikeOpInterface mainLoop,
   schedulePostLoopOps(mainLoop, schedule, layout, localSchedOpts,
                       categorizer.getOpToDpIdMap(), dpIdToPartition);
 
-  // Update defaultPartition after computation partitions are created.
-  layout.defaultPartition = layout.getDefaultPartition();
+  // Match the explicit TLX backward layout for dependent 2-CTA attention.
+  // The eight-warp base group owns computation/epilogue, while the TMEM/TMA
+  // reduction is a specialized four-warp group. Selecting computation as the
+  // default here lets memory planning see the final role placement; changing a
+  // four-warp computation partition to eight warps after planning introduces a
+  // full-tile relayout buffer and can exceed the Blackwell SMEM limit.
+  ModuleOp module = mainLoop->getParentOfType<ModuleOp>();
+  bool preferComputationDefault =
+      module && module->hasAttr(ttng::AttrTwoCTAsName) &&
+      layout.relayPartition && layout.reductionPartition &&
+      dataPartitionFactor == 1 && localSchedOpts.mergeEpilogueToComputation &&
+      sharedComputePartition;
+  if (preferComputationDefault) {
+    layout.makeDefaultPartition(schedule, sharedComputePartition, mainLoop);
+    // Match TLX's specialized task order as well: reduction, GEMM, load,
+    // relay. Besides making IR comparison direct, this keeps warp-group and
+    // requested-register arrays role-aligned in downstream passes.
+    schedule.swapPartitions(1, layout.reductionPartition->getIndex(), mainLoop);
+    schedule.swapPartitions(2, layout.gemmPartition->getIndex(), mainLoop);
+  }
+
+  // Update the fallback default after computation partitions are created.
+  // makeDefaultPartition already set the deliberate 2-CTA default above.
+  if (!preferComputationDefault)
+    layout.defaultPartition = layout.getDefaultPartition();
 
   // Scan partitions for one that requires 4 warps (TMEM or WarpGroupDot
   // ops) and promote it to index 0 so it becomes the default warp group.
@@ -2218,7 +2318,7 @@ getInitialSchedule(LoopLikeOpInterface mainLoop,
                         categorizer.getOpToDpIdMap(),
                         std::move(dpIdToPartition),
                         createComputePartitions,
-                        categorizer.hasComputeAnchorNoMMA()};
+                        categorizer.hasComputeAnchorNoMMA(createsEpilogue)};
 }
 
 namespace {
