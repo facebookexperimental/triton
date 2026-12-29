@@ -115,6 +115,13 @@ The `scf.while` is threaded analogously to `scf.for` (`createNewWhileWrapper` /
 3. The after-region `scf.yield` yields the next accumCnt value back, so it flows
    to the next iteration's before args.
 
+A related zero-trip case occurs when an outer-produced operand feeds multiple
+sequential sibling loops. Predicating the EMPTY completion on the last
+iteration of the lexically final loop is insufficient because that loop may be
+empty. Such channels use one `tcgen5.commit` after the final sibling loop, so
+the outer-cadence release occurs exactly once regardless of which inner loops
+execute.
+
 Two kinds of counters can live on a persistent while:
 
 - **Nested-loop counter** — for the inner warp-specialized `scf.for` (e.g. the
