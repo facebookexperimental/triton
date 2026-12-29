@@ -266,10 +266,18 @@ enum class CLCWSCase {
 
 static CLCWSCase classifyCLC(ttng::CLCReadOp readOp, scf::WhileOp &whileOut) {
   SmallVector<AsyncTaskId> taskIds = getAsyncTaskIds(readOp.getOperation());
-  if (taskIds.size() <= 1)
-    return CLCWSCase::PassThrough;
-
   auto whileOp = readOp->getParentOfType<scf::WhileOp>();
+  if (taskIds.size() <= 1) {
+    // Every partition tests the loop condition, so code partitioning would
+    // clone a fetch that sits in one partition into the others, and each clone
+    // would claim its own tile.
+    if (!taskIds.empty() && whileOp && getAllPartitions(whileOp).size() > 1) {
+      LDBG("reject: clc_read of a partitioned while is in a single partition");
+      return CLCWSCase::Reject;
+    }
+    return CLCWSCase::PassThrough;
+  }
+
   if (!whileOp) {
     LDBG("reject: clc_read replicated across partitions but not in a while");
     return CLCWSCase::Reject;
