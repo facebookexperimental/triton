@@ -182,7 +182,7 @@ struct Transform2CTALoads
   void runOnOperation() override {
     ModuleOp moduleOp = getOperation();
 
-    if (!ttg::isPhysicalCluster(moduleOp))
+    if (!ttng::is2CTA(moduleOp))
       return;
 
     // TLX kernels manage their own 2-CTA load splitting and synchronization.
