@@ -59,7 +59,8 @@ def NVGPUTestWSMemoryPlanner
 
   let description = "This pass computes a memory configuration for autoWS";
 
-  let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect"];
+  let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect",
+                           "mlir::triton::nvws::NVWSDialect"];
   let options =
       [Option<"numBuffers", "num-buffers", "int32_t", /*default*/ "0",
               "number of buffering for warp specialization">,
@@ -188,7 +189,8 @@ def NVGPUTestWSBufferAllocation
 
   let description = "This pass creates buffers for each async task channel.";
 
-  let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect"];
+  let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect",
+                           "mlir::triton::nvws::NVWSDialect"];
 }
 
 def NVGPUTestWSHoistTMEMStore
