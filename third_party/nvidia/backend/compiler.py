@@ -110,6 +110,45 @@ def get_ptxas(arch: int) -> knobs.NvidiaTool:
     return knobs.nvidia.ptxas_blackwell if arch >= 100 else knobs.nvidia.ptxas
 
 
+_PTXAS_SPILLS = re.compile(r"(\d+) bytes spill stores,\s*(\d+) bytes spill loads\b")
+# 65536 registers per SM shared by up to 2048 resident threads.
+_FULL_OCCUPANCY_REGS_PER_THREAD = 32
+
+
+def _entry_register_usage(log: str) -> tuple[int, bool] | None:
+    entries = re.findall(r"(?m)^ptxas info\s*:\s*Compiling entry function '([^']+)'", log)
+    if len(entries) != 1:
+        return None
+    reports = re.split(r"(?m)^ptxas info\s*:\s*Function properties for ([^\r\n]+)\r?\n", log)
+    entry_reports = [report for name, report in zip(reports[1::2], reports[2::2]) if name.strip() == entries[0]]
+    if len(entry_reports) != 1:
+        return None
+    report = entry_reports[0]
+    registers = re.findall(r"(?m)^ptxas info\s*:\s*Used (\d+) registers\b", report)
+    spills = _PTXAS_SPILLS.findall(report)
+    if len(registers) != 1 or len(spills) != 1:
+        return None
+    stores, loads = spills[0]
+    return int(registers[0]), bool(int(stores) or int(loads))
+
+
+def ptxas_spill_reg_alloc_workaround(log: str, extra_options: list[str]) -> list[str]:
+    """`--regAllocOptLevel=2` for a kernel whose entry function ptxas squeezed to 32 registers and that spills there.
+
+    ptxas 13.3 to 13.5 can miscompile the spill code of such kernels at the default register-allocation level. On
+    H100, an L2-norm backward kernel with 32 rows per program and 2 or 4 warps gets 32 registers, spills about 6.7 KB,
+    and returns three wrong rows in every block. Level 2 assembles it correctly. Kernels whose entry function keeps more
+    registers or does not spill keep the default level and the cubin they had before.
+    """
+    if any(o.startswith("--regAllocOptLevel") for o in extra_options):
+        return []
+    usage = _entry_register_usage(log)
+    if usage is None:
+        return []
+    registers, has_spills = usage
+    return ["--regAllocOptLevel=2"] if has_spills and registers <= _FULL_OCCUPANCY_REGS_PER_THREAD else []
+
+
 @functools.lru_cache()
 def get_ptxas_version(arch: int = 80):
     mock_ver = knobs.nvidia.mock_ptx_version
@@ -1013,7 +1052,7 @@ class CUDABackend(BaseBackend):
             if not use_meta_ws:
                 passes.ttgpuir.add_assign_latencies(pm, opt.num_stages, use_meta_ws)
                 passes.ttgpuir.add_schedule_loops(pm, opt.num_stages, use_meta_ws)
-            passes.ttgpuir.add_pipeline(pm, opt.num_stages, dump_enabled)
+            passes.ttgpuir.add_pipeline(pm, opt.num_stages, dump_enabled, ptx_version)
         elif capability // 10 >= 10:
             if not knobs.nvidia.use_modulo_schedule:
                 passes.ttgpuir.add_fuse_nested_loops(pm)
@@ -1087,7 +1126,7 @@ class CUDABackend(BaseBackend):
                     knobs.nvidia.ws_tile_prefetch_depth,
                     tma_store_pipelining,
                 )
-            passes.ttgpuir.add_pipeline(pm, opt.num_stages, dump_enabled)
+            passes.ttgpuir.add_pipeline(pm, opt.num_stages, dump_enabled, ptx_version)
             passes.ttgpuir.add_optimize_partition_warps(pm)
             passes.ttgpuir.add_combine_tensor_select_and_if(pm)
             # hoist again and allow hoisting out of if statements
@@ -1418,9 +1457,13 @@ class CUDABackend(BaseBackend):
         # compile_iq: keep Triton's compile cache canonical -- make_cubin always assembles the plain
         # (no-ACF) cubin. A tuned ACF is applied in-memory at load time via apply_compile_iq_acf
         # (see core compiler.py _maybe_apply_compile_iq), never baked into the cached cubin.
-        return self._ptxas_compile(src, opt, capability)
+        cubin, log = self._ptxas_compile(src, opt, capability, capture_log=True)
+        reg_alloc = ptxas_spill_reg_alloc_workaround(log, opt.ptx_options.split(" ") if opt.ptx_options else [])
+        if reg_alloc:
+            cubin, _ = self._ptxas_compile(src, opt, capability, capture_log=True, extra_options=reg_alloc)
+        return cubin
 
-    def _ptxas_compile(self, src, opt, capability, apply_controls=None):
+    def _ptxas_compile(self, src, opt, capability, apply_controls=None, *, capture_log=False, extra_options=()):
         ptxas_tool = get_ptxas(self.target.arch)
         ptxas = ptxas_tool.path
         with (
@@ -1474,6 +1517,7 @@ class CUDABackend(BaseBackend):
                 "-v",
                 *disable_opt,
                 *ptx_extra_options,
+                *extra_options,
                 f"--gpu-name={arch}",
                 fsrc.name,
                 "-o",
@@ -1481,9 +1525,10 @@ class CUDABackend(BaseBackend):
             ]
             try:
                 subprocess.run(ptxas_cmd, check=True, close_fds=False, stderr=flog, env=knobs.nvidia.get_tool_env())
+                with open(flog.name) as log_file:
+                    log = log_file.read()
                 if knobs.nvidia.dump_ptxas_log:
-                    with open(flog.name) as log_file:
-                        print(log_file.read())
+                    print(log)
 
                 if os.path.exists(fsrc.name):
                     os.remove(fsrc.name)
@@ -1519,7 +1564,7 @@ please share the reproducer above with Triton project.
                 cubin = f.read()
             if os.path.exists(fbin):
                 os.remove(fbin)
-        return cubin
+        return (cubin, log) if capture_log else cubin
 
     def apply_compile_iq_acf(self, ck):
         """compile_iq consumption (gated by TRITON_COMPILE_IQ_APPLY).
