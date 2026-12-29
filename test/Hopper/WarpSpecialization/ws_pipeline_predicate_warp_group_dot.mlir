@@ -1,6 +1,9 @@
-// RUN: env TRITON_USE_META_WS=1 triton-opt %s -tritongpu-pipeline | FileCheck %s
-// UNSUPPORTED: true
-// Fails on release/3.8.x; XFAILed on top of the stack.
+// RUN: triton-opt %s -allow-unregistered-dialect -tritongpu-pipeline | FileCheck %s
+// RUN: env TRITON_USE_META_WS=1 triton-opt %s -allow-unregistered-dialect -tritongpu-pipeline | FileCheck %s
+
+// 3.8: the dot sits in stage 2 of 4 here (main: the last stage). release/3.8.x
+// only predicates ops before the last stage, so main's input never reaches the
+// predicated dot.
 
 // Regression guard for the pipeliner `warp_group_dot` predication dominance
 // error (bug #42 in .llms/rules/partition-scheduler-bugs.md): predicating a
@@ -27,14 +30,16 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %c128_i32 = arith.constant 128 : i32
     %0:3 = scf.for %arg5 = %c0_i32 to %c128_i32 step %c1_i32 iter_args(%arg6 = %arg0, %arg7 = %arg1, %arg8 = %arg2) -> (tensor<256x128xf32, #mma>, tensor<256x32x!tt.ptr<f32>, #blocked>, tensor<32x128x!tt.ptr<f32>, #blocked1>)  : i32 {
       %1 = tt.load %arg7 {loop.cluster = 4 : i32, loop.stage = 0 : i32} : tensor<256x32x!tt.ptr<f32>, #blocked>
-      %2 = ttg.local_alloc %1 {loop.cluster = 0 : i32, loop.stage = 3 : i32} : (tensor<256x32xf32, #blocked>) -> !ttg.memdesc<256x32xf32, #shared, #smem>
+      %2 = ttg.local_alloc %1 {loop.cluster = 2 : i32, loop.stage = 2 : i32} : (tensor<256x32xf32, #blocked>) -> !ttg.memdesc<256x32xf32, #shared, #smem>
       %3 = tt.load %arg8 {loop.cluster = 4 : i32, loop.stage = 0 : i32} : tensor<32x128x!tt.ptr<f32>, #blocked1>
-      %4 = ttg.local_alloc %3 {loop.cluster = 0 : i32, loop.stage = 3 : i32} : (tensor<32x128xf32, #blocked1>) -> !ttg.memdesc<32x128xf32, #shared1, #smem>
-      %5 = ttng.warp_group_dot %2, %4, %arg6 {inputPrecision = 0 : i32, loop.cluster = 0 : i32, loop.stage = 3 : i32} : !ttg.memdesc<256x32xf32, #shared, #smem> * !ttg.memdesc<32x128xf32, #shared1, #smem> -> tensor<256x128xf32, #mma>
+      %4 = ttg.local_alloc %3 {loop.cluster = 2 : i32, loop.stage = 2 : i32} : (tensor<32x128xf32, #blocked1>) -> !ttg.memdesc<32x128xf32, #shared1, #smem>
+      %5 = ttng.warp_group_dot %2, %4, %arg6 {inputPrecision = 0 : i32, loop.cluster = 2 : i32, loop.stage = 2 : i32} : !ttg.memdesc<256x32xf32, #shared, #smem> * !ttg.memdesc<32x128xf32, #shared1, #smem> -> tensor<256x128xf32, #mma>
+      %last = arith.addi %arg5, %c1_i32 {loop.cluster = 0 : i32, loop.stage = 3 : i32} : i32
+      "use"(%last) {loop.cluster = 0 : i32, loop.stage = 3 : i32} : (i32) -> ()
       %6 = tt.addptr %arg7, %arg3 {loop.cluster = 3 : i32, loop.stage = 1 : i32} : tensor<256x32x!tt.ptr<f32>, #blocked>, tensor<256x32xi32, #blocked>
       %7 = tt.addptr %arg8, %arg4 {loop.cluster = 3 : i32, loop.stage = 1 : i32} : tensor<32x128x!tt.ptr<f32>, #blocked1>, tensor<32x128xi32, #blocked1>
       scf.yield %5, %6, %7 : tensor<256x128xf32, #mma>, tensor<256x32x!tt.ptr<f32>, #blocked>, tensor<32x128x!tt.ptr<f32>, #blocked1>
-    } {tt.num_stages = 4 : i32, tt.scheduled_max_stage = 1 : i32}
+    } {tt.num_stages = 4 : i32, tt.scheduled_max_stage = 3 : i32}
     tt.return %0#0, %0#1, %0#2 : tensor<256x128xf32, #mma>, tensor<256x32x!tt.ptr<f32>, #blocked>, tensor<32x128x!tt.ptr<f32>, #blocked1>
   }
 }
