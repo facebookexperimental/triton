@@ -3,6 +3,7 @@
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/STLExtras.h"
 
 #include <algorithm>
 #include <tuple>
@@ -69,9 +70,21 @@ getVec(const LinearLayout &cvt, const LinearLayout &tile, int maxnreg) {
 // Get the maximum number of registers per thread based on the context. This is
 // by default 256, but it can be overridden by `ttg.maxnreg` set on the module
 // or a contextual register limit set by the compiler on partitions.
+// For a non-power-of-two tensor with an unresolved share, use the allocator's
+// minimum until the actual allocation is available.
 int getContextualMaxNReg(Operation *op) {
+  auto hasNonPowerOfTwoTensor = [](Operation *op) {
+    return llvm::any_of(
+        llvm::concat<Type>(op->getOperandTypes(), op->getResultTypes()),
+        [](Type type) {
+          auto tensor = dyn_cast<RankedTensorType>(type);
+          return tensor &&
+                 !llvm::all_of(tensor.getShape(), llvm::isPowerOf2_64);
+        });
+  };
   // Check the immediate parent op to see if it places a register constraint.
-  auto getFromParent = [](Operation *op) -> std::optional<int> {
+  auto getFromParent = [queryOp = op, hasNonPowerOfTwoTensor](
+                           Operation *op) -> std::optional<int> {
     Operation *parent = op->getParentOp();
     if (auto mod = dyn_cast<ModuleOp>(parent)) {
       if (auto attr = mod->getAttrOfType<IntegerAttr>(AttrMaxRegistersName))
@@ -85,8 +98,12 @@ int getContextualMaxNReg(Operation *op) {
       if (auto actRegisters = partitions.getParentOp().getActualRegisters())
         return (*actRegisters)[1 + idx];
       if (auto requestedRegisters =
-              partitions.getParentOp().getRequestedRegisters())
-        return (*requestedRegisters)[idx];
+              partitions.getParentOp().getRequestedRegisters()) {
+        int request = (*requestedRegisters)[idx];
+        return request == -1 && hasNonPowerOfTwoTensor(queryOp)
+                   ? kMinWarpSpecializeRegisters
+                   : request;
+      }
       return {};
     }
 
