@@ -22,7 +22,10 @@ def TritonGPUPipeline : Pass<"tritongpu-pipeline", "mlir::ModuleOp"> {
            "number of pipeline stages">,
     Option<"dumpIntermediateSteps", "dump-intermediate-steps",
            "bool", /*default*/"false",
-           "Dump intermediate steps">
+           "Dump intermediate steps">,
+    Option<"ptxVersion", "ptx-version",
+           "int32_t", /*default*/"80",
+           "PTX version">
   ];
 }
 
