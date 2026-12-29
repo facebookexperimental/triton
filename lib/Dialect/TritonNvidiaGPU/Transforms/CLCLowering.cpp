@@ -157,9 +157,11 @@ struct CLCHoistPass
       auto whileOp = dyn_cast<scf::WhileOp>(blk->getParentOp());
       if (!whileOp || blk != &whileOp.getAfter().front())
         return;
-      scf::ForOp kLoop = whileOp->hasAttr(kWarpSpecializeAttrName)
-                             ? findLongKLoop(issue, minSteps)
-                             : nullptr;
+      // release/3.8.x: only under Meta autoWS, which specializes this loop.
+      scf::ForOp kLoop =
+          whileOp->hasAttr(kWarpSpecializeAttrName) && isMetaWSEnabled(whileOp)
+              ? findLongKLoop(issue, minSteps)
+              : nullptr;
       if (kLoop) {
         issue->moveAfter(kLoop);
         return;
