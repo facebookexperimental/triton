@@ -1,4 +1,6 @@
-// RUN: triton-opt %s -split-input-file -tritongpu-remove-layout-conversions | FileCheck %s
+// RUN: env TRITON_USE_META_WS=1 triton-opt %s -split-input-file -tritongpu-remove-layout-conversions | FileCheck %s
+// release/3.8.x: without Meta autoWS the original cost model decides.
+// RUN: triton-opt %s -split-input-file -tritongpu-remove-layout-conversions | FileCheck %s --check-prefix=NOMETAWS
 
 // GEMM epilogue: the accumulator comes out of TMEM in the tmem_load layout and
 // is combined with a TMA-loaded tile, a broadcast row, a broadcast column and a
@@ -16,6 +18,10 @@
 #linear = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [0, 64]], warp = [[16, 0], [32, 0]], block = []}>
 #tmem = #ttng.tensor_memory_encoding<blockM = 64, blockN = 128, colStride = 1>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  // NOMETAWS-LABEL: @tmem_epilogue_row_reduce
+  // NOMETAWS: arith.select
+  // NOMETAWS-NEXT: %[[TILE:.*]] = ttg.convert_layout {{.*}} : tensor<64x128xf32, {{.*}} -> tensor<64x128xf32,
+  // NOMETAWS-NEXT: "tt.reduce"(%[[TILE]])
   // CHECK-LABEL: @tmem_epilogue_row_reduce
   // CHECK: %[[ACC:.*]] = ttng.tmem_load {{.*}} -> tensor<64x128xf32, #linear>
   // CHECK-NOT: ttg.convert_layout {{.*}} : tensor<64x128xf32, #linear> ->
