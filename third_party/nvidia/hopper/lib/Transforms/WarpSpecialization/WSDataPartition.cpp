@@ -112,6 +112,43 @@ static void remapSlicedBufferIds(triton::FuncOp funcOp,
   }
 }
 
+// A two-group FA forward pipeline alternates the single-buffer QK tiles:
+// QK0(next), PV1(previous), QK1(next), PV0(current).  The frontend marks
+// each contraction's role before data partitioning; once each contraction
+// has a concrete partition index, materialize its distinct stage/order.
+// This mirrors the hand-written TLX schedule without affecting other
+// data-partitioned kernels.
+static void setTwoCTAInterleaveSchedule(Operation *op, unsigned partition,
+                                        unsigned numPartitions) {
+  auto attr = op->getAttrOfType<StringAttr>(kAutoWSAnnotationAttrName);
+  if (!attr || numPartitions != 2)
+    return;
+  auto parsed = llvm::json::parse(attr.getValue());
+  if (!parsed) {
+    llvm::consumeError(parsed.takeError());
+    return;
+  }
+  auto *object = parsed->getAsObject();
+  if (!object)
+    return;
+  auto role = object->getString(kAutoWSTwoCTAInterleaveRoleKey);
+  if (!role || (*role != "qk" && *role != "pv"))
+    return;
+  if (*role == "qk") {
+    (*object)[kAutoWSStageKey] = "0";
+    (*object)[kAutoWSOrderKey] = partition == 0 ? "0" : "2";
+  } else {
+    (*object)[kAutoWSStageKey] = partition == 0 ? "0" : "1";
+    (*object)[kAutoWSOrderKey] = partition == 0 ? "3" : "1";
+  }
+
+  std::string serialized;
+  llvm::raw_string_ostream stream(serialized);
+  stream << *parsed;
+  op->setAttr(kAutoWSAnnotationAttrName,
+              StringAttr::get(op->getContext(), stream.str()));
+}
+
 static bool containsAll(const SmallVector<AsyncTaskId> &superset,
                         const SmallVector<AsyncTaskId> &subset) {
   for (AsyncTaskId id : subset) {
@@ -1364,6 +1401,8 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
     auto newOp = builder.clone(*op, mappings);
     setAsyncTaskIds(newOp, sliceTaskIds);
     newOp->setAttr(kDataPartitionIdAttrName, builder.getI32IntegerAttr(offset));
+    if (numOfPartitions > 1 && isDotOrMMAv5Op(newOp))
+      setTwoCTAInterleaveSchedule(newOp, offset, numOfPartitions);
     if (numOfPartitions > 1 && isa<LocalAllocOp, ttng::TMEMAllocOp>(newOp)) {
       newOp->setLoc(appendToNameLoc(
           newOp->getLoc(), "_" + std::to_string(offset), op->getContext()));
@@ -2455,123 +2494,130 @@ static void reorderLoadsToFirstUse(triton::FuncOp &funcOp) {
 // operation identities.  This matches TLX's complete DP0-then-DP1 execution.
 static void serializeDataPartitionedOps(triton::FuncOp &funcOp) {
   funcOp.walk([&](Block *block) {
-    // Do not move a region-owning control-flow operation relative to values
-    // used only inside its nested regions: those captures are not explicit
-    // SSA operands of the parent op.  The profitable FA correction block has
-    // only straight-line tensor operations (tt.reduce regions are explicit
-    // dataflow ops), while entry/outer blocks contain scf control flow.
-    if (llvm::any_of(*block, [](Operation &op) {
-          return isa<LoopLikeOpInterface, scf::IfOp>(&op);
-        }))
-      return;
+    auto serializeSegment = [&](SmallVector<Operation *> &candidates) {
+      if (candidates.empty())
+        return;
 
-    DenseMap<Operation *, unsigned> originalOrder;
-    DenseMap<Operation *, int64_t> partitionId;
-    unsigned index = 0;
-    for (Operation &op : *block) {
-      originalOrder[&op] = index++;
-      if (auto id = op.getAttrOfType<IntegerAttr>(kDataPartitionIdAttrName))
-        partitionId[&op] = id.getInt();
-    }
+      DenseMap<Operation *, unsigned> originalOrder;
+      DenseMap<Operation *, int64_t> partitionId;
+      for (auto [index, op] : llvm::enumerate(candidates)) {
+        originalOrder[op] = index;
+        if (auto id = op->getAttrOfType<IntegerAttr>(kDataPartitionIdAttrName))
+          partitionId[op] = id.getInt();
+      }
 
-    DenseSet<int64_t> ids;
-    for (auto [op, id] : partitionId)
-      ids.insert(id);
-    if (ids.size() < 2)
-      return;
+      DenseSet<int64_t> ids;
+      for (auto [op, id] : partitionId)
+        ids.insert(id);
+      if (ids.size() < 2)
+        return;
 
-    // Auxiliary layout conversions are sometimes built explicitly instead of
-    // through cloneAndSetResultType.  Infer their partition from a unique
-    // marked operand so users move with their producer.
-    bool changed = true;
-    while (changed) {
-      changed = false;
-      for (Operation &blockOp : *block) {
-        Operation *op = &blockOp;
-        if (partitionId.count(op) || op->hasTrait<OpTrait::IsTerminator>())
-          continue;
-        std::optional<int64_t> inferred;
-        bool conflicting = false;
-        for (Value operand : op->getOperands()) {
-          Operation *def = operand.getDefiningOp();
-          auto it = def ? partitionId.find(def) : partitionId.end();
-          if (it == partitionId.end())
+      // Auxiliary layout conversions are sometimes built explicitly instead
+      // of through cloneAndSetResultType. Infer their partition from a unique
+      // marked operand so users move with their producer.
+      bool changed = true;
+      while (changed) {
+        changed = false;
+        for (Operation *op : candidates) {
+          if (partitionId.count(op))
             continue;
-          if (inferred && *inferred != it->second) {
-            conflicting = true;
-            break;
+          std::optional<int64_t> inferred;
+          bool conflicting = false;
+          for (Value operand : op->getOperands()) {
+            Operation *def = operand.getDefiningOp();
+            auto it = def ? partitionId.find(def) : partitionId.end();
+            if (it == partitionId.end())
+              continue;
+            if (inferred && *inferred != it->second) {
+              conflicting = true;
+              break;
+            }
+            inferred = it->second;
           }
-          inferred = it->second;
-        }
-        if (inferred && !conflicting) {
-          partitionId[op] = *inferred;
-          changed = true;
+          if (inferred && !conflicting) {
+            partitionId[op] = *inferred;
+            changed = true;
+          }
         }
       }
-    }
 
-    // Rebuild the whole block, not just marked operations.  Region-bearing
-    // operations such as tt.reduce and shared scalar/layout adapters can be
-    // definitions or users of a marked value.  Keeping them in the
-    // topological schedule guarantees SSA dominance while the partition id is
-    // still the primary ordering key whenever dependencies permit it.
-    SmallVector<Operation *> candidates;
-    for (Operation &op : *block) {
-      if (!op.hasTrait<OpTrait::IsTerminator>())
-        candidates.push_back(&op);
-    }
-    DenseSet<Operation *> candidateSet(candidates.begin(), candidates.end());
-    // Memory order that SSA does not show. Slices only touch their own part of
-    // a buffer, so marked ops may be regrouped, but an unmarked op (a flag
-    // store, atomic, barrier or shared load) keeps its order with every op it
-    // conflicts with, i.e. when at least one of the two writes.
-    DenseMap<Operation *, SmallVector<Operation *>> orderedAfter;
-    SmallVector<std::pair<Operation *, MemoryUses>> memoryOps;
-    for (Operation *op : candidates) {
-      MemoryUses uses = getMemoryUses(op);
-      if (uses.empty())
-        continue;
-      for (auto &[before, beforeUses] : memoryOps)
-        if ((!partitionId.count(op) || !partitionId.count(before)) &&
-            mayConflict(beforeUses, uses))
-          orderedAfter[op].push_back(before);
-      memoryOps.push_back({op, std::move(uses)});
-    }
-    DenseSet<Operation *> emitted;
-    SmallVector<Operation *> ordered;
-    ordered.reserve(candidates.size());
-    while (ordered.size() != candidates.size()) {
-      Operation *best = nullptr;
-      auto key = [&](Operation *op) {
-        int64_t id = partitionId.count(op) ? partitionId.lookup(op) : -1;
-        return std::pair(id, originalOrder.lookup(op));
-      };
-      for (Operation *candidate : candidates) {
-        if (emitted.contains(candidate))
+      // Rebuild the straight-line segment, not just marked operations.
+      // Region-bearing dataflow operations such as tt.reduce can be
+      // definitions or users of a marked value. Keeping them in the
+      // topological schedule guarantees SSA dominance while the partition id
+      // remains the primary ordering key whenever dependencies permit it.
+      DenseSet<Operation *> candidateSet(candidates.begin(), candidates.end());
+      // Memory order that SSA does not show. Slices only touch their own part
+      // of a buffer, so marked ops may be regrouped, but an unmarked op (a flag
+      // store, atomic, barrier or shared load) keeps its order with every op it
+      // conflicts with, i.e. when at least one of the two writes.
+      DenseMap<Operation *, SmallVector<Operation *>> orderedAfter;
+      SmallVector<std::pair<Operation *, MemoryUses>> memoryOps;
+      for (Operation *op : candidates) {
+        MemoryUses uses = getMemoryUses(op);
+        if (uses.empty())
           continue;
-        bool ready = llvm::all_of(candidate->getOperands(), [&](Value operand) {
-          Operation *def = operand.getDefiningOp();
-          return !def || !candidateSet.contains(def) || emitted.contains(def);
-        });
-        ready = ready && llvm::all_of(orderedAfter.lookup(candidate),
-                                      [&](Operation *before) {
-                                        return emitted.contains(before);
-                                      });
-        if (ready && (!best || key(candidate) < key(best)))
-          best = candidate;
+        for (auto &[before, beforeUses] : memoryOps)
+          if ((!partitionId.count(op) || !partitionId.count(before)) &&
+              mayConflict(beforeUses, uses))
+            orderedAfter[op].push_back(before);
+        memoryOps.push_back({op, std::move(uses)});
       }
-      assert(best && "cycle while serializing data-partition operations");
-      emitted.insert(best);
-      ordered.push_back(best);
-    }
+      DenseSet<Operation *> emitted;
+      SmallVector<Operation *> ordered;
+      ordered.reserve(candidates.size());
+      while (ordered.size() != candidates.size()) {
+        Operation *best = nullptr;
+        auto key = [&](Operation *op) {
+          int64_t id = partitionId.count(op) ? partitionId.lookup(op) : -1;
+          return std::pair(id, originalOrder.lookup(op));
+        };
+        for (Operation *candidate : candidates) {
+          if (emitted.contains(candidate))
+            continue;
+          bool ready =
+              llvm::all_of(candidate->getOperands(), [&](Value operand) {
+                Operation *def = operand.getDefiningOp();
+                return !def || !candidateSet.contains(def) ||
+                       emitted.contains(def);
+              });
+          ready = ready && llvm::all_of(orderedAfter.lookup(candidate),
+                                        [&](Operation *before) {
+                                          return emitted.contains(before);
+                                        });
+          if (ready && (!best || key(candidate) < key(best)))
+            best = candidate;
+        }
+        assert(best && "cycle while serializing data-partition operations");
+        emitted.insert(best);
+        ordered.push_back(best);
+      }
 
-    Operation *anchor = candidates.back()->getNextNode();
-    for (Operation *op : ordered) {
-      if (anchor)
-        op->moveBefore(anchor);
-      else
-        op->moveBefore(block, block->end());
+      Operation *anchor = candidates.back()->getNextNode();
+      for (Operation *op : ordered) {
+        if (anchor)
+          op->moveBefore(anchor);
+        else
+          op->moveBefore(block, block->end());
+      }
+    };
+
+    // Control-flow operations may capture values in nested regions without
+    // listing those captures as parent-op operands. Keep each such operation
+    // fixed and independently serialize the straight-line segments around it.
+    // This covers both the body of a partitioned loop and the post-loop FA
+    // epilogue without moving the loop itself.
+    SmallVector<Operation *> segment;
+    for (Operation &op : llvm::make_early_inc_range(*block)) {
+      if (op.hasTrait<OpTrait::IsTerminator>() ||
+          isa<LoopLikeOpInterface, scf::IfOp>(&op)) {
+        serializeSegment(segment);
+        segment.clear();
+        continue;
+      }
+      segment.push_back(&op);
     }
+    serializeSegment(segment);
   });
 
   funcOp.walk([&](Operation *op) { op->removeAttr(kDataPartitionIdAttrName); });
