@@ -30,6 +30,10 @@ class SwizzledSharedEncodingAttr;
 // bounds, including triangular nests; resolve warp-specialize captures.
 bool haveEquivalentWarpSpecializeLoopNests(ArrayRef<scf::ForOp> lhs,
                                            ArrayRef<scf::ForOp> rhs);
+
+// Whether AccelerateMatmul lowers `op` (a tt.dot or tt.dot_scaled) to a tcgen05
+// MMA, i.e. gives it a TMEM accumulator, on a cuda:100-119 target.
+bool lowersToTcgen05MMA(Operation *op, int computeCapability);
 } // namespace gpu
 } // namespace triton
 
