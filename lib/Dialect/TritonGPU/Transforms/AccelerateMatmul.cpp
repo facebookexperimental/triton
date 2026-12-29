@@ -530,6 +530,8 @@ public:
     }
 
     auto mmaVersion = getMMAVersionSafe(computeCapability, dotOp);
+    if (mmaVersion != 3 && dotOp->hasAttr("tlx.wgmma_valid_n"))
+      return failure();
     auto mmaResult =
         createMMAEncodingForDot(dotOp, rewriter, computeCapability, mmaVersion);
     if (!(mmaResult.versionMajor >= 1 && mmaResult.versionMajor <= 3))
@@ -563,6 +565,8 @@ public:
       // dot.
       for (auto attr : dotOp->getDiscardableAttrs())
         newDot->setDiscardableAttr(attr.getName(), attr.getValue());
+      if (auto width = dotOp->getAttr("tlx.wgmma_valid_n"))
+        newDot->setAttr("tlx.wgmma_valid_n", width);
     } else {
       int minBitwidth =
           std::min(computeOrigBitWidth(a), computeOrigBitWidth(b));
@@ -1136,6 +1140,14 @@ public:
         context, computeCapability, benefitMMAv5);
 
     if (applyPatternsGreedily(m, std::move(patterns)).failed())
+      return signalPassFailure();
+    WalkResult narrowedDots = m.walk([](DotOp dot) {
+      if (!dot->hasAttr("tlx.wgmma_valid_n"))
+        return WalkResult::advance();
+      dot.emitOpError("valid_n requires Hopper warp-group dot lowering");
+      return WalkResult::interrupt();
+    });
+    if (narrowedDots.wasInterrupted())
       return signalPassFailure();
     // Now that we have picked the mma type, decompose dot that are not natively
     // supported.
