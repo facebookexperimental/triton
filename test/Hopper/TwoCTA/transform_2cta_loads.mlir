@@ -2,6 +2,9 @@
 // Cooperative marking is a performance choice; the knob selects the per-CTA
 // protocol for A/B benchmarking while leaving B splitting in place.
 // RUN: env TRITON_DISABLE_2CTA_COOPERATIVE_LOADS=1 triton-opt %s -split-input-file --nvgpu-2cta-transform-loads | FileCheck %s --check-prefix=PERCTA
+// A split B needs the peer CTA's half, so a split MMA must also get the
+// cross-CTA rendezvous.
+// RUN: triton-opt %s -split-input-file --nvgpu-2cta-transform-loads --nvgpu-insert-2cta-sync | FileCheck %s --check-prefix=SYNC
 
 // Test: Transform B descriptor loads for 2-CTA mode.
 // When TCGen5MMAOp has two_ctas=true, the pass should:
@@ -427,6 +430,11 @@ module attributes {"ttg.cluster-dim-x" = 2 : i32, "ttg.cluster-dim-y" = 1 : i32,
 // PERCTA: tt.make_tensor_descriptor %{{.*}} : !tt.ptr<i8>, !tt.tensordesc<64x64xi8>
 // PERCTA: tt.descriptor_load %{{.*}} {two_cta_b} : !tt.tensordesc<64x64xi8>
 // PERCTA-NOT: two_cta_load
+// SYNC-LABEL: @matmul_2cta_scaled_transform_loads
+// SYNC: ttng.init_barrier %{{.*}}, 2 :
+// SYNC: ttng.arrive_barrier {{.*}}#ttng.shared_cluster_memory
+// SYNC: ttng.wait_barrier
+// SYNC-NEXT: ttng.tc_gen5_mma_scaled {{.*}}two_ctas
 
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
 #blocked3 = #ttg.blocked<{sizePerThread = [1, 128], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
