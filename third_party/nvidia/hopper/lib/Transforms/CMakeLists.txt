@@ -73,4 +73,5 @@ add_triton_library(NVHopperTransforms
   MLIRTransformUtils
   TritonGPUModuloCore
   TritonNVIDIAGPUToLLVM
+  TritonInstrumentIR
 )
