@@ -47,7 +47,8 @@ static Value createExchangeTensor(OpBuilder &builder, Location loc,
       reshapedShape.push_back(size);
     }
   }
-  Value reshaped = tt::ReshapeOp::create(builder, loc, reshapedShape, source);
+  Value reshaped = tt::ReshapeOp::create(builder, loc, reshapedShape, source,
+                                         /*allowReorder=*/false);
   SmallVector<int32_t> order;
   for (unsigned dim = 0; dim < reshapedShape.size(); ++dim)
     if (dim != splitDim)
@@ -139,7 +140,7 @@ public:
 
   void runOnOperation() override {
     ModuleOp module = getOperation();
-    if (!ttg::isPhysicalCluster(module) || module->hasAttr("tlx.has_tlx_ops"))
+    if (!ttng::is2CTA(module) || module->hasAttr("tlx.has_tlx_ops"))
       return;
 
     WalkResult result = module.walk([&](ttng::TCGen5MMAOp mma) {
