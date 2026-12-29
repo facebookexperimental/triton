@@ -603,7 +603,35 @@ configs_bwd = [
 ]
 
 
-@triton.autotune(configs=configs_bwd, key=["N_CTX", "HEAD_DIM", "CAUSAL"])
+configs_bwd_fp32_dq = [
+    triton.Config(
+        {
+            "BLOCK_M": 64,
+            "BLOCK_N": 128,
+            "NUM_BUFFERS_Q": 2,
+            "NUM_BUFFERS_DQ_STORE": 1,
+            "NUM_MMA_GROUPS_BWD": 2,
+            "NUM_MMA_WARPS_BWD": 8,
+            "BWD_REGISTERS": 240,
+        },
+        num_stages=1,
+        num_warps=4,
+        pre_hook=_host_descriptor_bwd_pre_hook,
+    ),
+]
+
+
+def _prune_bwd_configs_for_fp32_dq(configs, named_args, **kwargs):
+    if named_args.get("FP32_DQ", False):
+        return configs_bwd_fp32_dq
+    return configs
+
+
+@triton.autotune(
+    configs=configs_bwd,
+    key=["N_CTX", "HEAD_DIM", "CAUSAL", "FP32_DQ"],
+    prune_configs_by={"early_config_prune": _prune_bwd_configs_for_fp32_dq},
+)
 @triton.jit
 def _attn_bwd_tlx(
     desc_q,
@@ -614,6 +642,8 @@ def _attn_bwd_tlx(
     desc_dq,
     desc_dk,
     desc_dv,
+    DK_ptr,
+    DV_ptr,
     M,
     D,
     H,
@@ -627,6 +657,7 @@ def _attn_bwd_tlx(
     NUM_MMA_WARPS_BWD: tl.constexpr,
     BWD_REGISTERS: tl.constexpr,
     CAUSAL: tl.constexpr,
+    FP32_DQ: tl.constexpr = False,
 ):
     RCP_LN2: tl.constexpr = 1.4426950408889634
 
@@ -822,7 +853,10 @@ def _attn_bwd_tlx(
                 dq *= sm_scale
                 dq_store_buf = cid * NUM_BUFFERS_DQ_STORE + q_iter % NUM_BUFFERS_DQ_STORE
                 tlx.async_descriptor_store_wait(NUM_BUFFERS_DQ_STORE - 1)
-                tlx.local_store(dq_store_smem[dq_store_buf], dq.to(tlx.dtype_of(desc_dq)))
+                if FP32_DQ:
+                    tlx.local_store(dq_store_smem[dq_store_buf], dq)
+                else:
+                    tlx.local_store(dq_store_smem[dq_store_buf], dq.to(tlx.dtype_of(desc_dq)))
                 tlx.fence_async_shared()
                 tlx.async_descriptor_store(
                     desc_dq,
@@ -833,29 +867,36 @@ def _attn_bwd_tlx(
 
             dk *= sm_scale
             tlx.async_descriptor_store_wait(0)
-            dkv_store_buf: tl.constexpr = cid * NUM_BUFFERS_DQ_STORE
-            tlx.local_store(dq_store_smem[dkv_store_buf], dk.to(tlx.dtype_of(desc_dk)))
-            tlx.fence_async_shared()
-            tlx.async_descriptor_store(
-                desc_dk,
-                dq_store_smem[dkv_store_buf],
-                [global_start_n + cid_start_n, 0],
-            )
-            tlx.async_descriptor_store_wait(0)
-            tlx.local_store(dq_store_smem[dkv_store_buf], dv.to(tlx.dtype_of(desc_dv)))
-            tlx.fence_async_shared()
-            tlx.async_descriptor_store(
-                desc_dv,
-                dq_store_smem[dkv_store_buf],
-                [global_start_n + cid_start_n, 0],
-            )
-            tlx.async_descriptor_store_wait(0)
+            if FP32_DQ:
+                # Direct BF16 epilogue store avoids FP32/BF16 SMEM dtype mismatch with zero extra SMEM.
+                offs_n_ep = (global_start_n + cid_start_n + tl.arange(0, CID_BLOCK_N)).to(tl.int64)
+                offs_d_ep = tl.arange(0, HEAD_DIM).to(tl.int64)
+                tl.store(DK_ptr + offs_n_ep[:, None] * HEAD_DIM + offs_d_ep[None, :], dk.to(tl.bfloat16))
+                tl.store(DV_ptr + offs_n_ep[:, None] * HEAD_DIM + offs_d_ep[None, :], dv.to(tl.bfloat16))
+            else:
+                dkv_store_buf: tl.constexpr = cid * NUM_BUFFERS_DQ_STORE
+                tlx.local_store(dq_store_smem[dkv_store_buf], dk.to(tlx.dtype_of(desc_dk)))
+                tlx.fence_async_shared()
+                tlx.async_descriptor_store(
+                    desc_dk,
+                    dq_store_smem[dkv_store_buf],
+                    [global_start_n + cid_start_n, 0],
+                )
+                tlx.async_descriptor_store_wait(0)
+                tlx.local_store(dq_store_smem[dkv_store_buf], dv.to(tlx.dtype_of(desc_dv)))
+                tlx.fence_async_shared()
+                tlx.async_descriptor_store(
+                    desc_dv,
+                    dq_store_smem[dkv_store_buf],
+                    [global_start_n + cid_start_n, 0],
+                )
+                tlx.async_descriptor_store_wait(0)
 
 
 class _attention(torch.autograd.Function):
 
     @staticmethod
-    def forward(ctx, q, k, v, sm_scale, causal, config):
+    def forward(ctx, q, k, v, sm_scale, causal, config, fp32_dq=False):
         # shape constraints
         HEAD_DIM_Q, HEAD_DIM_K = q.shape[-1], k.shape[-1]
         # when v is in float8_e5m2 it is transposed.
@@ -951,6 +992,7 @@ class _attention(torch.autograd.Function):
         ctx.sm_scale = sm_scale
         ctx.HEAD_DIM = HEAD_DIM_K
         ctx.causal = causal
+        ctx.fp32_dq = fp32_dq
         return o
 
     @staticmethod
@@ -958,7 +1000,7 @@ class _attention(torch.autograd.Function):
         q, k, v, o, M = ctx.saved_tensors
         assert do.is_contiguous()
         assert q.stride() == k.stride() == v.stride() == o.stride() == do.stride()
-        dq = torch.empty_like(q)
+        dq_accum = torch.empty_like(q, dtype=torch.float32) if ctx.fp32_dq else torch.empty_like(q)
         dk = torch.empty_like(k)
         dv = torch.empty_like(v)
         BATCH, N_HEAD, N_CTX = q.shape[:3]
@@ -971,7 +1013,7 @@ class _attention(torch.autograd.Function):
             o,
             do,
             delta,
-            dq,
+            dq_accum,
             N_CTX,
             BLOCK_M=PRE_BLOCK,
             HEAD_DIM=ctx.HEAD_DIM,
@@ -983,7 +1025,7 @@ class _attention(torch.autograd.Function):
         desc_k = TensorDescriptor(k, shape=[y_dim, ctx.HEAD_DIM], strides=[ctx.HEAD_DIM, 1], block_shape=dummy_block)
         desc_v = TensorDescriptor(v, shape=[y_dim, ctx.HEAD_DIM], strides=[ctx.HEAD_DIM, 1], block_shape=dummy_block)
         desc_do = TensorDescriptor(do, shape=[y_dim, ctx.HEAD_DIM], strides=[ctx.HEAD_DIM, 1], block_shape=dummy_block)
-        desc_dq = TensorDescriptor(dq, shape=[y_dim, ctx.HEAD_DIM], strides=[ctx.HEAD_DIM, 1], block_shape=dummy_block)
+        desc_dq = TensorDescriptor(dq_accum, shape=[y_dim, ctx.HEAD_DIM], strides=[ctx.HEAD_DIM, 1], block_shape=dummy_block)
         desc_dk = TensorDescriptor(dk, shape=[y_dim, ctx.HEAD_DIM], strides=[ctx.HEAD_DIM, 1], block_shape=dummy_block)
         desc_dv = TensorDescriptor(dv, shape=[y_dim, ctx.HEAD_DIM], strides=[ctx.HEAD_DIM, 1], block_shape=dummy_block)
         _attn_bwd_tlx[grid](
@@ -995,19 +1037,23 @@ class _attention(torch.autograd.Function):
             desc_dq,
             desc_dk,
             desc_dv,
+            dk,
+            dv,
             M,
             delta,
             N_HEAD,
             N_CTX,
             HEAD_DIM=ctx.HEAD_DIM,
             CAUSAL=ctx.causal,
+            FP32_DQ=ctx.fp32_dq,
         )
 
-        return dq, dk, dv, None, None, None
+        dq = dq_accum.to(q.dtype) if ctx.fp32_dq else dq_accum
+        return dq, dk, dv, None, None, None, None
 
 
-def attention(q, k, v, sm_scale, causal=False, config=None):
+def attention(q, k, v, sm_scale, causal=False, config=None, fp32_dq=False):
     if isinstance(causal, dict) and config is None:
         config = causal
         causal = False
-    return _attention.apply(q, k, v, sm_scale, causal, config)
+    return _attention.apply(q, k, v, sm_scale, causal, config, fp32_dq)
