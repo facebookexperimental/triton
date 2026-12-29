@@ -71,13 +71,14 @@ static Operation *findNestedOperandDUser(triton::FuncOp funcOp) {
 }
 
 // Code partitioning clones only ops with a task and erases the originals, so a
-// side effect without a task (e.g. an atomic whose result is unused) is lost.
+// side effect without a task (an atomic with an unused result, a barrier) is
+// lost.
 static Operation *findSideEffectWithoutTask(triton::FuncOp funcOp) {
   Operation *found = nullptr;
   funcOp.walk([&](Operation *op) {
-    // Barriers and fences only order memory.
+    // Fences are inserted after this pass, so none needs keeping here.
     if (op->getNumRegions() != 0 || !getAsyncTaskIds(op).empty() ||
-        isa<triton::gpu::BarrierOp, triton::nvidia_gpu::FenceAsyncSharedOp>(op))
+        isa<triton::nvidia_gpu::FenceAsyncSharedOp>(op))
       return WalkResult::advance();
     auto effects = dyn_cast<MemoryEffectOpInterface>(op);
     if (effects ? !effects.hasEffect<MemoryEffects::Write>()
