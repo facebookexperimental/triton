@@ -5149,10 +5149,11 @@ LogicalResult insertAsyncComm(
                   funcOp.getContext(),
                   getGuardedBufferIds(masterChannel, tokenMap, bufferMap))
               .build(funcOp.getContext());
-      optimizeTMALoads(builder, tmaLoads, *commChannel.producerBarrier,
-                       bufferIdx, bufferIdx, phase, tmaHeadProducer,
-                       headConsumer, consumerWaitPoint,
-                       additionalConsumerTaskIds, waitConstraints);
+      if (failed(optimizeTMALoads(
+              builder, tmaLoads, *commChannel.producerBarrier, bufferIdx,
+              bufferIdx, phase, tmaHeadProducer, headConsumer,
+              consumerWaitPoint, additionalConsumerTaskIds, waitConstraints)))
+        return failure();
     }
   }
 
