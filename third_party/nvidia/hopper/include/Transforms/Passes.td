@@ -407,6 +407,8 @@ def NVGPUAnalyze2CTADependencies
     resulting metadata is consumed by later exchange planning and is attached
     before warp specialization so scheduling and memory planning can account
     for the exchange.
+
+    Not run by compiler.py on release/3.8.x; reachable only from triton-opt.
   }];
 
   let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect",
@@ -422,6 +424,8 @@ def NVGPUPlan2CTAExchange : Pass<"nvgpu-plan-2cta-exchange", "mlir::ModuleOp"> {
     inserts an abstract ttng.two_cta_peer_gather before the shared-memory
     allocation feeding the MMA. Hardware DSMEM operations are materialized
     after warp specialization by a separate lowering pass.
+
+    Not run by compiler.py on release/3.8.x; reachable only from triton-opt.
   }];
 
   let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect",
@@ -439,6 +443,8 @@ def NVGPUMaterialize2CTAExchange
     matching slot with an async remote shared-memory store. Remote completion extends the
     existing AutoWS full barrier, so its consumer wait observes the completed
     tile without another shared allocation or cluster rendezvous.
+
+    Not run by compiler.py on release/3.8.x; reachable only from triton-opt.
   }];
 
   let dependentDialects = ["mlir::arith::ArithDialect", "mlir::scf::SCFDialect",
