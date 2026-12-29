@@ -200,6 +200,12 @@ static FailureOr<BLoadTrace> traceToDescriptorLoad(Value bMemDesc) {
 struct Transform2CTALoads
     : public impl::NVGPU2CTATransformLoadsBase<Transform2CTALoads> {
   DenseMap<Value, tt::TensorDescType> originalDescTypes;
+  // B operands (local_alloc / memdesc_trans results) already split by an
+  // earlier MMA that shares them.
+  DenseSet<Value> splitBOperands;
+  // Half-width B allocs written from registers. Each CTA writes its own half,
+  // so the MMAs reading them need a cluster-scoped fence.
+  DenseSet<Operation *> registerSplitBAllocs;
 
   void runOnOperation() override {
     ModuleOp moduleOp = getOperation();
@@ -217,9 +223,11 @@ struct Transform2CTALoads
       originalDescTypes.try_emplace(descLoad.getDesc(), descType);
     });
 
-    // Collect 2-CTA MMA ops.
-    SmallVector<ttng::TCGen5MMAOp> twoCTAMMAOps;
-    moduleOp->walk([&](ttng::TCGen5MMAOp mma) {
+    // Collect 2-CTA MMA ops. Walk the shared MMAv5 interface so both the plain
+    // (tc_gen5_mma) and scaled (tc_gen5_mma_scaled) ops are handled by one
+    // path.
+    SmallVector<ttng::MMAv5OpInterface> twoCTAMMAOps;
+    moduleOp->walk([&](ttng::MMAv5OpInterface mma) {
       if (mma.getTwoCtas())
         twoCTAMMAOps.push_back(mma);
     });
@@ -231,13 +239,61 @@ struct Transform2CTALoads
 
     DenseSet<Operation *> splitTransformedMMAs;
     for (auto mma : twoCTAMMAOps) {
-      if (splitTransformedMMAs.contains(mma))
+      Operation *op = mma.getOperation();
+      if (splitTransformedMMAs.contains(op) ||
+          splitBOperands.contains(mma.getB()))
         continue;
-      if (succeeded(transformSplitBLoad(mma, splitTransformedMMAs)))
+      // Both paths halve the B descriptor; they differ in how many MMAs consume
+      // the load. transformSplitBLoad handles a source-level tt.split feeding
+      // two MMAs by making two subslice views of one buffer, and only a plain
+      // MMA has that split. A scaled MMA has a single consumer and uses
+      // transformBLoad below.
+      if (auto plain = dyn_cast<ttng::TCGen5MMAOp>(op)) {
+        if (succeeded(transformSplitBLoad(plain, splitTransformedMMAs)))
+          continue;
+      }
+      if (succeeded(transformBLoad(mma.getB(), op)))
         continue;
-      if (failed(transformBLoad(mma)))
-        LDBG("Skipped MMA at " << mma.getLoc()
-                               << " (B not from descriptor load)");
+      // A 2-CTA MMA reads half of B from each CTA of the pair. Leaving the
+      // full B tile in both CTAs silently computes with the wrong half.
+      op->emitError("two_ctas dot: cannot split the B operand across the CTA "
+                    "pair (B must be a descriptor load, optionally transposed, "
+                    "with BLOCK_N / 2 >= 16)");
+      signalPassFailure();
+      return;
+    }
+
+    for (auto mma : twoCTAMMAOps) {
+      Value b = mma.getB();
+      while (Operation *def = b.getDefiningOp()) {
+        if (!def->hasTrait<OpTrait::MemDescViewTrait>())
+          break;
+        b = def->getOperand(0);
+      }
+      if (registerSplitBAllocs.contains(b.getDefiningOp()))
+        mma->setAttr(ttng::AttrTwoCTARegisterBName,
+                     UnitAttr::get(mma->getContext()));
+    }
+
+    // Host-side descriptor arguments are retyped to the half-width block in
+    // place. Any load of such an argument that was not replaced by a
+    // half-width load would read the wrong tile.
+    bool unsplitHostLoad = false;
+    moduleOp.walk([&](tt::DescriptorLoadOp descLoad) {
+      auto desc = descLoad.getDesc();
+      if (desc.getDefiningOp())
+        return;
+      auto orig = originalDescTypes.lookup(desc);
+      if (orig && orig != desc.getType() && !descLoad->hasAttr("two_cta_b")) {
+        descLoad.emitError("two_ctas dot: this load shares a descriptor "
+                           "argument with a 2-CTA B operand that was split "
+                           "across the CTA pair, but is not split itself");
+        unsplitHostLoad = true;
+      }
+    });
+    if (unsplitHostLoad) {
+      signalPassFailure();
+      return;
     }
 
     // A 2-CTA TMA load is issued by both CTAs as one hardware CTA-group
@@ -436,9 +492,11 @@ struct Transform2CTALoads
     return success();
   }
 
-  LogicalResult transformBLoad(ttng::TCGen5MMAOp mma) {
+  LogicalResult transformBLoad(Value b, Operation *mma) {
+    if (!b)
+      return failure();
     // Trace B operand back to DescriptorLoadOp.
-    FailureOr<BLoadTrace> trace = traceToDescriptorLoad(mma.getB());
+    FailureOr<BLoadTrace> trace = traceToDescriptorLoad(b);
     if (failed(trace))
       return failure();
     auto descLoad = trace->descLoad;
@@ -474,7 +532,7 @@ struct Transform2CTALoads
       return failure();
     }
 
-    MLIRContext *ctx = mma.getContext();
+    MLIRContext *ctx = mma->getContext();
     auto elemType = descType.getElementType();
     auto sharedLayout =
         shrinkSwizzleForShape(descType.getSharedLayout(), newBlockShape);
@@ -566,6 +624,9 @@ struct Transform2CTALoads
     builder.setInsertionPoint(localAlloc);
     auto newLocalAlloc = ttg::LocalAllocOp::create(builder, localAlloc.getLoc(),
                                                    newMemDescType, allocSrc);
+    // A register transpose makes the alloc a generic write.
+    if (trans)
+      registerSplitBAllocs.insert(newLocalAlloc);
 
     // --- Step 5: Replace uses and clean up ---
     if (memDescTrans) {
@@ -575,10 +636,12 @@ struct Transform2CTALoads
       newMemDescTrans->setAttrs(memDescTrans->getAttrs());
       memDescTrans.getResult().replaceAllUsesWith(newMemDescTrans.getResult());
       memDescTrans.erase();
+      splitBOperands.insert(newMemDescTrans.getResult());
       if (localAlloc.getResult().use_empty())
         localAlloc.erase();
     } else {
       localAlloc.getResult().replaceAllUsesWith(newLocalAlloc.getResult());
+      splitBOperands.insert(newLocalAlloc.getResult());
       localAlloc.erase();
     }
 
@@ -594,7 +657,7 @@ struct Transform2CTALoads
     if (makeDesc && makeDesc.getResult().use_empty())
       makeDesc.erase();
 
-    LDBG("Transformed B load for 2-CTA MMA at " << mma.getLoc());
+    LDBG("Transformed B load for 2-CTA MMA at " << mma->getLoc());
     return success();
   }
 };
