@@ -389,6 +389,17 @@ Phase 3 anchors them in the epilogue store partition. If the input meets no
 such op, or meets accumulators in more than one partition (data
 partitioning), its users take the default route.
 
+With no default partition (a persistent GEMM laid out as gemm, load and
+computation), nothing places these ops before `propagatePartitions`, which
+would give them to the load partition (their only def) and hand the
+accumulator to it through shared memory. An input that meets the unplaced ops
+of exactly one accumulator instead joins that accumulator's read and its
+forward slice in a computation partition, one per accumulator; the loop's
+`scf.yield` doesn't count as meeting it. On Hopper the accumulator is a
+`warp_group_dot` result inside the K loop, whose forward slice ends at the
+inner `scf.yield`, so outer-loop epilogue inputs never meet it and this path
+doesn't apply.
+
 ### Phase 6: `schedulePostLoopOps`
 
 Schedules post-loop operations (called at the end of `getInitialSchedule`,
