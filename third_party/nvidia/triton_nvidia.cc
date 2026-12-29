@@ -259,6 +259,12 @@ void init_triton_hopper_passes(py::module &&m) {
                             bool);
   ADD_PASS_WRAPPER_0("add_lower_cluster_reduce_to_ttgir",
                      mlir::createNVGPULowerClusterReduceToTTGIR);
+  ADD_PASS_WRAPPER_0("add_analyze_2cta_dependencies",
+                     mlir::createNVGPUAnalyze2CTADependencies);
+  ADD_PASS_WRAPPER_0("add_plan_2cta_exchange",
+                     mlir::createNVGPUPlan2CTAExchange);
+  ADD_PASS_WRAPPER_0("add_materialize_2cta_exchange",
+                     mlir::createNVGPUMaterialize2CTAExchange);
   ADD_PASS_WRAPPER_0("add_modulo_schedule", mlir::createNVGPUModuloSchedule);
   ADD_PASS_WRAPPER_0("add_list_schedule", mlir::createNVGPUListSchedule);
   ADD_PASS_WRAPPER_0("add_llm_schedule", mlir::createNVGPULLMSchedule);
