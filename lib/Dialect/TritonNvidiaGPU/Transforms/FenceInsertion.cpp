@@ -44,9 +44,15 @@ public:
       if (copyRegToSharedOpsA.empty() && copyRegToSharedOpsB.empty())
         return WalkResult::advance();
 
+      // The peer CTA writes its half of a split register-built B, so those
+      // generic writes need a cluster-scoped proxy fence.
+      auto mmaV5 = dyn_cast<MMAv5OpInterface>(dotOp.getOperation());
+      bool cluster = mmaV5 && mmaV5.getTwoCtas() &&
+                     !copyRegToSharedOpsB.empty() &&
+                     dotOp->hasAttr(AttrTwoCTARegisterBName);
       OpBuilder builder(dotOp);
       auto fence = FenceAsyncSharedOp::create(builder, dotOp.getLoc(),
-                                              /*bCluster=*/false);
+                                              /*bCluster=*/cluster);
       // If there is all the dependencies are outside of the loop try to hoist
       // the fence.
       while (auto loopOp = fence->getParentOfType<LoopLikeOpInterface>()) {
