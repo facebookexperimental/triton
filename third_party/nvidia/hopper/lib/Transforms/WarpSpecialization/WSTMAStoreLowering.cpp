@@ -195,7 +195,7 @@ struct NVGPUWSTMAStoreLoweringPass
 
 static constexpr const char *kCanRotateByBufferCount =
     "can_rotate_by_buffer_count";
-static constexpr const char *kPlannedPendingCount = "planned_pending_count";
+static constexpr const char *kCLCPersistentLoop = "ttg.clc_persistent";
 
 static bool isTMAStoreLikeOp(Operation *op) {
   return isa<ttng::AsyncTMACopyLocalToGlobalOp, ttng::AsyncTMAReduceOp>(op);
@@ -373,34 +373,66 @@ findLocalStoreWritingBuffer(scf::ForOp forOp, Value buffer, Operation *before,
   return writer;
 }
 
+// The cluster-launch-control operations that only a CLC scheduler emits.
+static bool isCLCOp(Operation *op) {
+  return isa<ttng::CLCAdvanceOp, ttng::CLCTryCancelAsyncOp, ttng::CLCReadOp>(
+      op);
+}
+
+// Dynamic-persistent and CLC schedulers both lower to scf.while. Only CLC may
+// rotate epilogue store waits across scheduler iterations; treating an atomic
+// dynamic scheduler as CLC races reuse of its epilogue staging buffers.
+static bool isCLCPersistentLoop(scf::WhileOp whileOp) {
+  if (whileOp->hasAttr(kCLCPersistentLoop))
+    return true;
+  bool hasCLC = false;
+  whileOp.walk([&](Operation *op) -> WalkResult {
+    if (isCLCOp(op)) {
+      hasCLC = true;
+      return WalkResult::interrupt();
+    }
+    return WalkResult::advance();
+  });
+  return hasCLC;
+}
+
 void doAnnotateTMAStoreWaits(triton::FuncOp funcOp) {
   MLIRContext *ctx = funcOp.getContext();
-  // Use walk to find TMAStoreTokenWaitOp ops inside ForOp bodies, including
-  // those nested inside SubtiledRegionOp regions.
-  funcOp.walk([&](scf::ForOp forOp) {
-    forOp.walk([&](ttng::TMAStoreTokenWaitOp waitOp) {
-      Value buffer;
-      auto *tmaOp = getDefiningTMAStoreOp(waitOp, buffer);
-      if (!tmaOp)
-        return;
+  // Code partitioning clones the scheduler loop once per partition, but only
+  // the scheduler partition keeps the CLC operations. Mark the original loop
+  // so every clone remains distinguishable from an atomic dynamic loop.
+  funcOp.walk([&](scf::WhileOp whileOp) {
+    if (isCLCPersistentLoop(whileOp))
+      whileOp->setAttr(kCLCPersistentLoop, UnitAttr::get(ctx));
+  });
+  // Annotate waits in counted loops and CLC persistent while loops, including
+  // waits nested inside SubtiledRegionOp regions.
+  funcOp.walk([&](ttng::TMAStoreTokenWaitOp waitOp) {
+    auto whileOp = waitOp->getParentOfType<scf::WhileOp>();
+    if (!waitOp->getParentOfType<scf::ForOp>() &&
+        (!whileOp || !isCLCPersistentLoop(whileOp)))
+      return;
+    Value buffer;
+    auto *tmaOp = getDefiningTMAStoreOp(waitOp, buffer);
+    if (!tmaOp)
+      return;
 
-      auto allocOp = buffer.getDefiningOp<ttg::LocalAllocOp>();
-      if (!allocOp)
-        return;
+    auto allocOp = buffer.getDefiningOp<ttg::LocalAllocOp>();
+    if (!allocOp)
+      return;
 
-      // Only annotate buffers that have buffer.copy from the memory planner.
-      // Buffers without buffer.copy were not planned and cannot be rotated.
-      auto bufferCopy = allocOp->getAttrOfType<IntegerAttr>("buffer.copy");
-      if (!bufferCopy)
-        return;
+    // Only annotate buffers that have buffer.copy from the memory planner.
+    // Buffers without buffer.copy were not planned and cannot be rotated.
+    auto bufferCopy = allocOp->getAttrOfType<IntegerAttr>("buffer.copy");
+    if (!bufferCopy)
+      return;
 
-      int k = bufferCopy.getInt();
-      if (k <= 0)
-        return;
+    int k = bufferCopy.getInt();
+    if (k <= 0)
+      return;
 
-      waitOp->setAttr(kCanRotateByBufferCount,
-                      IntegerAttr::get(IntegerType::get(ctx, 32), k));
-    });
+    waitOp->setAttr(kCanRotateByBufferCount,
+                    IntegerAttr::get(IntegerType::get(ctx, 32), k));
   });
 }
 
@@ -426,26 +458,24 @@ static bool isInMergedEpilogueLoop(scf::ForOp forOp) {
 // ---------------------------------------------------------------------------
 
 void doValidateTMAStoreAnnotations(triton::FuncOp funcOp) {
-  funcOp.walk([&](scf::ForOp forOp) {
-    forOp.walk([&](ttng::TMAStoreTokenWaitOp waitOp) {
-      if (!waitOp->hasAttr(kCanRotateByBufferCount))
-        return;
+  funcOp.walk([&](ttng::TMAStoreTokenWaitOp waitOp) {
+    if (!waitOp->hasAttr(kCanRotateByBufferCount))
+      return;
 
-      Value buffer;
-      auto *tmaOp = getDefiningTMAStoreOp(waitOp, buffer);
-      if (!tmaOp) {
-        waitOp->removeAttr(kCanRotateByBufferCount);
-        waitOp->removeAttr(kPlannedPendingCount);
-        return;
-      }
+    Value buffer;
+    auto *tmaOp = getDefiningTMAStoreOp(waitOp, buffer);
+    if (!tmaOp) {
+      waitOp->removeAttr(kCanRotateByBufferCount);
+      waitOp->removeAttr(ttng::kPlannedPendingCount);
+      return;
+    }
 
-      auto allocOp = buffer.getDefiningOp<ttg::LocalAllocOp>();
-      if (!allocOp) {
-        waitOp->removeAttr(kCanRotateByBufferCount);
-        waitOp->removeAttr(kPlannedPendingCount);
-        return;
-      }
-    });
+    auto allocOp = buffer.getDefiningOp<ttg::LocalAllocOp>();
+    if (!allocOp) {
+      waitOp->removeAttr(kCanRotateByBufferCount);
+      waitOp->removeAttr(ttng::kPlannedPendingCount);
+      return;
+    }
   });
 }
 
@@ -512,9 +542,33 @@ void doTMAStoreWaitReorder(triton::FuncOp funcOp) {
   // This is deliberately limited to direct tokens and staging writers in the
   // same block. The final use remains a drain.
   SmallVector<ttng::TMAStoreTokenWaitOp> straightLineWaits;
+  SmallVector<std::pair<scf::WhileOp, Attribute>> whileDrains;
   funcOp.walk([&](ttng::TMAStoreTokenWaitOp waitOp) {
-    if (!waitOp->getParentOfType<scf::ForOp>())
-      straightLineWaits.push_back(waitOp);
+    if (waitOp->hasAttr(kCanRotateByBufferCount))
+      waitOp->removeAttr(ttng::kPlannedPendingCount);
+
+    Operation *parentLoop = waitOp->getParentOfType<LoopLikeOpInterface>();
+    auto whileOp = dyn_cast_or_null<scf::WhileOp>(parentLoop);
+    if (parentLoop && (!whileOp || !isCLCPersistentLoop(whileOp)))
+      return;
+
+    straightLineWaits.push_back(waitOp);
+    if (!whileOp)
+      return;
+
+    auto rotateBy = waitOp->getAttrOfType<IntegerAttr>(kCanRotateByBufferCount);
+    if (!rotateBy || rotateBy.getInt() <= 0)
+      return;
+    waitOp.trySetPlannedPendingCount(rotateBy.getInt() - 1);
+    if (rotateBy.getInt() == 1)
+      return;
+    Attribute taskIds = waitOp->getAttr(kAsyncTaskIdAttrName);
+    bool alreadyTracked = std::any_of(
+        whileDrains.begin(), whileDrains.end(), [&](const auto &entry) {
+          return entry.first == whileOp && entry.second == taskIds;
+        });
+    if (!alreadyTracked)
+      whileDrains.emplace_back(whileOp, taskIds);
   });
   for (ttng::TMAStoreTokenWaitOp waitOp : straightLineWaits) {
     Operation *tmaStore = waitOp.getToken().getDefiningOp();
@@ -573,6 +627,17 @@ void doTMAStoreWaitReorder(triton::FuncOp funcOp) {
     }
   }
 
+  // CLC epilogues live directly in an scf.while rather than an scf.for. Their
+  // planned K-slot waits overlap stores across scheduler iterations, so drain
+  // each issuing task's queue when the persistent loop exits.
+  for (auto [whileOp, taskIds] : whileDrains) {
+    OpBuilder builder(whileOp);
+    builder.setInsertionPointAfter(whileOp);
+    auto drain = ttng::TMAStoreWaitOp::create(builder, whileOp.getLoc(), 0);
+    if (taskIds)
+      drain->setAttr(kAsyncTaskIdAttrName, taskIds);
+  }
+
   funcOp.walk([&](scf::ForOp forOp) {
     bool hasNestedFor = false;
     forOp.getBody()->walk([&](scf::ForOp) { hasNestedFor = true; });
@@ -629,7 +694,7 @@ void doTMAStoreWaitReorder(triton::FuncOp funcOp) {
       if (!attr)
         continue;
       int k = attr.getInt();
-      waitOp->removeAttr(kPlannedPendingCount);
+      waitOp->removeAttr(ttng::kPlannedPendingCount);
 
       // Find the defining TMA store op.
       Value buffer;
@@ -770,9 +835,7 @@ void doTMAStoreWaitReorder(triton::FuncOp funcOp) {
 
       if (!erasedWait) {
         waitOp->removeAttr(kCanRotateByBufferCount);
-        waitOp->setAttr(
-            kPlannedPendingCount,
-            IntegerAttr::get(IntegerType::get(funcOp.getContext(), 32), k - 1));
+        waitOp.trySetPlannedPendingCount(k - 1);
       }
       changed = true;
     }
@@ -1013,7 +1076,8 @@ computePendingsFromToken(Value token, ttng::TMAStoreTokenWaitOp waitOp,
 // pendings = number of TMA store-like ops issued after the token's defining
 // store and before this wait, in program execution order.
 static int computePendings(ttng::TMAStoreTokenWaitOp waitOp) {
-  if (auto planned = waitOp->getAttrOfType<IntegerAttr>(kPlannedPendingCount))
+  if (auto planned =
+          waitOp->getAttrOfType<IntegerAttr>(ttng::kPlannedPendingCount))
     return planned.getInt();
 
   ConditionContext context = getConditionContext(waitOp);
