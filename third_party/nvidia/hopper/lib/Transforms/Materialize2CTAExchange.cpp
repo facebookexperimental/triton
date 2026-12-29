@@ -535,6 +535,7 @@ static LogicalResult materializeGather(ttng::TwoCTAPeerGatherOp gather,
     if (failed(stagingBarrierId))
       return gather.emitError(
           "no named-barrier slot remains for the 2-CTA staging rendezvous");
+    // release/3.8.x named-barrier ops take a raw i32 id.
     Value stagingBarrier =
         arith::ConstantIntOp::create(builder, loc, *stagingBarrierId, 32);
     int numThreads =
