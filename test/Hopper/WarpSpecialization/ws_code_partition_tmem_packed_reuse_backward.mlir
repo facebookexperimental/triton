@@ -1,7 +1,7 @@
 // RUN: triton-opt %s --nvgpu-test-ws-code-partition="num-buffers=2" --mlir-print-debuginfo --mlir-use-nameloc-as-prefix | FileCheck %s
-// RUN: sed 's/loop.cluster = 1 : i32, loop.stage = 2 : i32/loop.cluster = 1 : i32, loop.stage = 3 : i32/' %s | not --crash triton-opt --nvgpu-test-ws-code-partition="num-buffers=2" 2>&1 | FileCheck %s --check-prefix=STAGE
+// RUN: sed 's/loop.cluster = 1 : i32, loop.stage = 2 : i32/loop.cluster = 1 : i32, loop.stage = 3 : i32/' %s | not triton-opt --nvgpu-test-ws-code-partition="num-buffers=2" 2>&1 | FileCheck %s --check-prefix=STAGE
 // Same input with alpha_0 two stages after the QK owner: must not compile.
-// STAGE: whole-overwrite TMEM reuse: the sibling must be scheduled exactly one stage after its owner
+// STAGE: error: whole-overwrite TMEM reuse: the sibling must be scheduled exactly one stage after its owner
 
 // Regression test for whole-allocation overwrite with packed TMEM reuse,
 // exercised by the FA-fwd-persistent TMEM aliasing race.
