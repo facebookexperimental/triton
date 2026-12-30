@@ -3,10 +3,13 @@
 #include "mlir/Transforms/RegionUtils.h"
 #include "nvidia/hopper/include/Transforms/Passes.h"
 #include "triton/Analysis/Utility.h"
+#include "triton/Dialect/Triton/IR/DiscardableAttributes.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/PipeliningUtility.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
+#include "llvm/Support/JSON.h"
+#include "llvm/Support/raw_ostream.h"
 
 #include <optional>
 
@@ -21,6 +24,93 @@ namespace mlir {
 #define LDBG(X) LLVM_DEBUG(DBGS() << X << "\n")
 
 static const char *kDataPartitionAttrName = "tt.data_partition_factor";
+static const char *kDataPartitionIdAttrName = "tt.data_partition_id";
+
+// Calls `fn` on the buffer id of every well-formed channel in the op's
+// tt.autows annotation and writes back the ids it returns.
+static void mapAutoWSBufferIds(Operation *op,
+                               llvm::function_ref<unsigned(unsigned)> fn) {
+  auto attr = op->getAttrOfType<StringAttr>(kAutoWSAnnotationAttrName);
+  if (!attr)
+    return;
+  auto parsed = llvm::json::parse(attr.getValue());
+  if (!parsed) {
+    llvm::consumeError(parsed.takeError());
+    return;
+  }
+  auto *object = parsed->getAsObject();
+  auto *channels = object ? object->getArray(kAutoWSChannelsKey) : nullptr;
+  if (!channels)
+    return;
+
+  bool changed = false;
+  for (llvm::json::Value &channel : *channels) {
+    auto channelString = channel.getAsString();
+    if (!channelString)
+      continue;
+    SmallVector<StringRef, 5> fields;
+    StringRef(*channelString).split(fields, ',');
+    if (fields.size() != kAutoWSChannelMinFields &&
+        fields.size() != kAutoWSChannelMaxFields)
+      continue;
+    unsigned oldId;
+    if (fields[kAutoWSChannelBufferIdField].getAsInteger(10, oldId))
+      continue;
+    unsigned newId = fn(oldId);
+    if (newId == oldId)
+      continue;
+    std::string newIdStr = std::to_string(newId);
+    fields[kAutoWSChannelBufferIdField] = newIdStr;
+    channel = llvm::join(fields, ",");
+    changed = true;
+  }
+  if (!changed)
+    return;
+
+  std::string serialized;
+  llvm::raw_string_ostream stream(serialized);
+  stream << *parsed;
+  op->setAttr(kAutoWSAnnotationAttrName,
+              StringAttr::get(op->getContext(), stream.str()));
+}
+
+// Give each slice of an annotated MMA its own buffer ids. An MMA that was not
+// sliced keeps its ids, so the new ids move past them when they would collide.
+static void remapSlicedBufferIds(triton::FuncOp funcOp,
+                                 unsigned numPartitions) {
+  if (numPartitions < 2)
+    return;
+  DenseSet<unsigned> keptIds;
+  SmallVector<std::pair<Operation *, unsigned>> sliced;
+  funcOp.walk([&](Operation *op) {
+    if (!op->hasAttr(kAutoWSAnnotationAttrName))
+      return;
+    if (auto id = op->getAttrOfType<IntegerAttr>(kDataPartitionIdAttrName))
+      sliced.push_back({op, id.getInt()});
+    else
+      mapAutoWSBufferIds(op, [&](unsigned id) {
+        keptIds.insert(id);
+        return id;
+      });
+  });
+
+  unsigned base = 0;
+  bool collides = false;
+  for (auto [op, partition] : sliced) {
+    unsigned p = partition;
+    mapAutoWSBufferIds(op, [&](unsigned id) {
+      collides |= keptIds.contains(id * numPartitions + p);
+      return id;
+    });
+  }
+  if (collides)
+    base = *llvm::max_element(keptIds) + 1;
+  for (auto [op, partition] : sliced) {
+    unsigned p = partition;
+    mapAutoWSBufferIds(
+        op, [&](unsigned id) { return base + id * numPartitions + p; });
+  }
+}
 
 static bool containsAll(const SmallVector<AsyncTaskId> &superset,
                         const SmallVector<AsyncTaskId> &subset) {
@@ -1273,6 +1363,7 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
     builder.setInsertionPoint(op);
     auto newOp = builder.clone(*op, mappings);
     setAsyncTaskIds(newOp, sliceTaskIds);
+    newOp->setAttr(kDataPartitionIdAttrName, builder.getI32IntegerAttr(offset));
     if (numOfPartitions > 1 && isa<LocalAllocOp, ttng::TMEMAllocOp>(newOp)) {
       newOp->setLoc(appendToNameLoc(
           newOp->getLoc(), "_" + std::to_string(offset), op->getContext()));
@@ -2020,6 +2111,14 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
     llvm_unreachable("unsupported op type");
   }
 
+  // Some slicing paths construct the replacement explicitly rather than via
+  // cloneAndSetResultType (notably TMEM loads, transposes, and ranges).  Mark
+  // every replacement uniformly so the post-slice scheduler can serialize
+  // the complete partition chain instead of hoisting unmarked TMEM loads from
+  // both partitions together.
+  if (newOp != op)
+    newOp->setAttr(kDataPartitionIdAttrName, builder.getI32IntegerAttr(offset));
+
   LLVM_DEBUG({
     LDBG("resulting");
     newOp->dump();
@@ -2185,6 +2284,79 @@ static std::optional<Attribute> getEffectiveSplatAttr(Value v) {
   return std::nullopt;
 }
 
+struct MemoryUse {
+  SideEffects::Resource *resource;
+  bool write;
+  Value base; // The allocation or kernel argument accessed, null if unknown.
+};
+using MemoryUses = SmallVector<MemoryUse>;
+
+static Value getMemoryBase(Value value) {
+  while (value) {
+    if (auto arg = dyn_cast<BlockArgument>(value))
+      return isa<triton::FuncOp>(arg.getOwner()->getParentOp()) ? value
+                                                                : Value();
+    Operation *def = value.getDefiningOp();
+    if (isa<LocalAllocOp, ttng::TMEMAllocOp>(def))
+      return def->getResult(0);
+    // Apart from allocations, an op that yields a memdesc is a view of its
+    // first operand.
+    if (!isa<MemDescType>(value.getType()) &&
+        !isa<MakeTensorDescOp, SplatOp, AddPtrOp, BroadcastOp, ReshapeOp,
+             ExpandDimsOp, TransOp, ConvertLayoutOp>(def))
+      return {};
+    value = def->getNumOperands() ? def->getOperand(0) : Value();
+  }
+  return {};
+}
+
+// Effects on memory other ops can see. Filling a buffer the op itself
+// allocates (ttg.local_alloc %src) is not one: its users carry an SSA edge.
+static MemoryUses getMemoryUses(Operation *op) {
+  // Awaits a CLC token, which already orders it; it reads no kernel memory.
+  if (isa<ttng::CLCReadOp>(op))
+    return {};
+  std::optional<SmallVector<MemoryEffects::EffectInstance>> effects =
+      getEffectsRecursively(op);
+  if (!effects)
+    return {{SideEffects::DefaultResource::get(), true, Value()}};
+  // An atomic can guard any memory, so nothing may pass it.
+  bool atomic = isa<AtomicRMWOp, AtomicCASOp>(op);
+  MemoryUses uses;
+  for (const MemoryEffects::EffectInstance &effect : *effects) {
+    if (effect.getValue() && effect.getValue().getDefiningOp() == op)
+      continue;
+    if (isa<MemoryEffects::Allocate>(effect.getEffect()))
+      continue;
+    uses.push_back({effect.getResource(),
+                    !isa<MemoryEffects::Read>(effect.getEffect()),
+                    atomic ? Value() : getMemoryBase(effect.getValue())});
+  }
+  return uses;
+}
+
+// The default resource stands for memory we know nothing about. Different
+// allocations never overlap. Different kernel arguments are assumed not to, so
+// a load may pass a store, but two stores keep their order: the second may be a
+// flag that publishes the first.
+static bool mayConflict(const MemoryUses &a, const MemoryUses &b) {
+  auto *any = SideEffects::DefaultResource::get();
+  for (const MemoryUse &x : a) {
+    for (const MemoryUse &y : b) {
+      if (!x.write && !y.write)
+        continue;
+      if (x.resource != y.resource && x.resource != any && y.resource != any)
+        continue;
+      bool distinct = x.base && y.base && x.base != y.base;
+      bool publishes =
+          x.write && y.write && distinct && isa<BlockArgument>(x.base);
+      if (!distinct || publishes)
+        return true;
+    }
+  }
+  return false;
+}
+
 /// Reorder load ops within each basic block so that loads are sorted by the
 /// position of their earliest use in the same block. This ensures that after
 /// data partitioning, loads are placed closer to their first consumer.
@@ -2234,6 +2406,19 @@ static void reorderLoadsToFirstUse(triton::FuncOp &funcOp) {
       return a.second < b.second;
     });
 
+    // True if moving `load` before `target` would take it past an op that may
+    // write the memory it reads.
+    auto crossesConflict = [](Operation *load, Operation *target) {
+      bool up = target && target->isBeforeInBlock(load);
+      Operation *first = up ? target : load->getNextNode();
+      Operation *last = up ? load : target;
+      MemoryUses loadUses = getMemoryUses(load);
+      for (Operation *op = first; op && op != last; op = op->getNextNode())
+        if (mayConflict(loadUses, getMemoryUses(op)))
+          return true;
+      return false;
+    };
+
     // Reorder loads in sorted order. Each load is placed after the previous
     // sorted load, but never before any of its own operands (to preserve SSA
     // dominance).
@@ -2255,10 +2440,147 @@ static void reorderLoadsToFirstUse(triton::FuncOp &funcOp) {
         }
       }
 
-      if (canMove && curLoad != target)
+      if (canMove && curLoad != target && !crossesConflict(curLoad, target))
         curLoad->moveBefore(target);
     }
   });
+}
+
+// Recursive slicing inserts each clone beside its source operation.  With two
+// data partitions this leaves independent chains interleaved operation by
+// operation, extending the live ranges of both partitions.  In FA forward the
+// correction task then holds both BM256 accumulator halves live and ptxas
+// spills them.  Group the clones by partition while the graph is still purely
+// data-partitioned, before scheduling and channel construction capture any
+// operation identities.  This matches TLX's complete DP0-then-DP1 execution.
+static void serializeDataPartitionedOps(triton::FuncOp &funcOp) {
+  funcOp.walk([&](Block *block) {
+    // Do not move a region-owning control-flow operation relative to values
+    // used only inside its nested regions: those captures are not explicit
+    // SSA operands of the parent op.  The profitable FA correction block has
+    // only straight-line tensor operations (tt.reduce regions are explicit
+    // dataflow ops), while entry/outer blocks contain scf control flow.
+    if (llvm::any_of(*block, [](Operation &op) {
+          return isa<LoopLikeOpInterface, scf::IfOp>(&op);
+        }))
+      return;
+
+    DenseMap<Operation *, unsigned> originalOrder;
+    DenseMap<Operation *, int64_t> partitionId;
+    unsigned index = 0;
+    for (Operation &op : *block) {
+      originalOrder[&op] = index++;
+      if (auto id = op.getAttrOfType<IntegerAttr>(kDataPartitionIdAttrName))
+        partitionId[&op] = id.getInt();
+    }
+
+    DenseSet<int64_t> ids;
+    for (auto [op, id] : partitionId)
+      ids.insert(id);
+    if (ids.size() < 2)
+      return;
+
+    const DenseMap<Operation *, int64_t> slicedId = partitionId;
+
+    // Auxiliary layout conversions are sometimes built explicitly instead of
+    // through cloneAndSetResultType.  Infer their partition from a unique
+    // marked operand so users move with their producer.
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (Operation &blockOp : *block) {
+        Operation *op = &blockOp;
+        if (partitionId.count(op) || op->hasTrait<OpTrait::IsTerminator>())
+          continue;
+        std::optional<int64_t> inferred;
+        bool conflicting = false;
+        for (Value operand : op->getOperands()) {
+          Operation *def = operand.getDefiningOp();
+          auto it = def ? partitionId.find(def) : partitionId.end();
+          if (it == partitionId.end())
+            continue;
+          if (inferred && *inferred != it->second) {
+            conflicting = true;
+            break;
+          }
+          inferred = it->second;
+        }
+        if (inferred && !conflicting) {
+          partitionId[op] = *inferred;
+          changed = true;
+        }
+      }
+    }
+
+    // Rebuild the whole block, not just marked operations.  Region-bearing
+    // operations such as tt.reduce and shared scalar/layout adapters can be
+    // definitions or users of a marked value.  Keeping them in the
+    // topological schedule guarantees SSA dominance while the partition id is
+    // still the primary ordering key whenever dependencies permit it.
+    SmallVector<Operation *> candidates;
+    for (Operation &op : *block) {
+      if (!op.hasTrait<OpTrait::IsTerminator>())
+        candidates.push_back(&op);
+    }
+    DenseSet<Operation *> candidateSet(candidates.begin(), candidates.end());
+    // Memory order that SSA does not show. Two slices only touch their own part
+    // of a buffer, so their ops may be regrouped. Any other pair that conflicts
+    // keeps its order, including an op whose partition was only inferred, such
+    // as a flag store.
+    DenseMap<Operation *, SmallVector<Operation *>> orderedAfter;
+    SmallVector<std::pair<Operation *, MemoryUses>> memoryOps;
+    auto inDifferentSlices = [&](Operation *a, Operation *b) {
+      auto itA = slicedId.find(a), itB = slicedId.find(b);
+      return itA != slicedId.end() && itB != slicedId.end() &&
+             itA->second != itB->second;
+    };
+    for (Operation *op : candidates) {
+      MemoryUses uses = getMemoryUses(op);
+      if (uses.empty())
+        continue;
+      for (auto &[before, beforeUses] : memoryOps)
+        if (!inDifferentSlices(op, before) && mayConflict(beforeUses, uses))
+          orderedAfter[op].push_back(before);
+      memoryOps.push_back({op, std::move(uses)});
+    }
+    DenseSet<Operation *> emitted;
+    SmallVector<Operation *> ordered;
+    ordered.reserve(candidates.size());
+    while (ordered.size() != candidates.size()) {
+      Operation *best = nullptr;
+      auto key = [&](Operation *op) {
+        int64_t id = partitionId.count(op) ? partitionId.lookup(op) : -1;
+        return std::pair(id, originalOrder.lookup(op));
+      };
+      for (Operation *candidate : candidates) {
+        if (emitted.contains(candidate))
+          continue;
+        bool ready = llvm::all_of(candidate->getOperands(), [&](Value operand) {
+          Operation *def = operand.getDefiningOp();
+          return !def || !candidateSet.contains(def) || emitted.contains(def);
+        });
+        ready = ready && llvm::all_of(orderedAfter.lookup(candidate),
+                                      [&](Operation *before) {
+                                        return emitted.contains(before);
+                                      });
+        if (ready && (!best || key(candidate) < key(best)))
+          best = candidate;
+      }
+      assert(best && "cycle while serializing data-partition operations");
+      emitted.insert(best);
+      ordered.push_back(best);
+    }
+
+    Operation *anchor = candidates.back()->getNextNode();
+    for (Operation *op : ordered) {
+      if (anchor)
+        op->moveBefore(anchor);
+      else
+        op->moveBefore(block, block->end());
+    }
+  });
+
+  funcOp.walk([&](Operation *op) { op->removeAttr(kDataPartitionIdAttrName); });
 }
 
 bool doDataPartition(triton::FuncOp &funcOp, unsigned numConsumerGroups) {
@@ -2340,6 +2662,9 @@ bool doDataPartition(triton::FuncOp &funcOp, unsigned numConsumerGroups) {
     LDBG("final cleanup failed");
     return false;
   }
+
+  remapSlicedBufferIds(funcOp, partitionScheme.numPartitions);
+  serializeDataPartitionedOps(funcOp);
 
   // Make sure original ops are not used
   LLVM_DEBUG({
