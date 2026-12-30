@@ -489,36 +489,44 @@ void reorderEpilogOps(const SmallVector<Channel *> &channels,
     // createBuffer inserts local_store ops in producer order, but TMA store
     // consumers execute in descriptor_store order. Preserve that order for
     // stores to the same descriptor so buffer reuse and wait rotation see the
-    // same sequence on both sides of the channel.
+    // same sequence on both sides of the channel. With early TMA store
+    // lowering the consumer is already an async_tma_copy_local_to_global.
     auto restoreDescriptorStoreProducerOrder = [&]() {
       DenseMap<Operation *, unsigned> opOrder;
       unsigned order = 0;
       for (Operation &op : *block)
         opOrder[&op] = order++;
 
-      auto getDescriptorStore = [](Operation *op) -> tt::DescriptorStoreOp {
+      auto getStoreDesc = [](Operation *op) -> Value {
         if (auto store = dyn_cast<tt::DescriptorStoreOp>(op))
-          return store;
+          return store.getDesc();
+        if (auto copy = dyn_cast<ttng::AsyncTMACopyLocalToGlobalOp>(op))
+          return copy.getDesc();
+        return nullptr;
+      };
+      auto getDescriptorStore = [&](Operation *op) -> Operation * {
+        if (getStoreDesc(op))
+          return op;
         for (Operation *user : op->getUsers()) {
-          if (auto store = dyn_cast<tt::DescriptorStoreOp>(user))
-            return store;
+          if (getStoreDesc(user))
+            return user;
         }
         return nullptr;
       };
 
-      using StoreChannel = std::pair<tt::DescriptorStoreOp, Channel *>;
+      using StoreChannel = std::pair<Operation *, Channel *>;
       llvm::MapVector<Value, SmallVector<StoreChannel>> channelsByDesc;
       for (auto *channel : channels) {
         Operation *dstOp = channel->getDstOp();
         if (!epilogOps.contains(dstOp))
           continue;
-        auto store = getDescriptorStore(dstOp);
+        Operation *store = getDescriptorStore(dstOp);
         if (!store || store->getBlock() != block)
           continue;
         Operation *srcOp = channel->getSrcOp();
         if (!srcOp || srcOp->getBlock() != block)
           continue;
-        channelsByDesc[store.getDesc()].push_back({store, channel});
+        channelsByDesc[getStoreDesc(store)].push_back({store, channel});
       }
 
       auto canMoveAfter = [](Operation *op, Operation *insertAfter) {
@@ -540,10 +548,10 @@ void reorderEpilogOps(const SmallVector<Channel *> &channels,
       for (auto &[desc, storeChannels] : channelsByDesc) {
         if (storeChannels.size() < 2)
           continue;
-        llvm::sort(storeChannels,
-                   [&](const StoreChannel &a, const StoreChannel &b) {
-                     return opOrder[a.first] < opOrder[b.first];
-                   });
+        llvm::stable_sort(storeChannels,
+                          [&](const StoreChannel &a, const StoreChannel &b) {
+                            return opOrder[a.first] < opOrder[b.first];
+                          });
 
         Operation *prevSrcOp = nullptr;
         for (auto &[store, channel] : storeChannels) {
@@ -2310,7 +2318,7 @@ desyncMMAv5Op(OpBuilderWithAsyncTaskIds &builder, ttng::MMAv5OpInterface mmaOp,
   return waitOp;
 }
 
-void replaceBufferReuse(triton::FuncOp funcOp, ReuseConfig *config) {
+LogicalResult replaceBufferReuse(triton::FuncOp funcOp, ReuseConfig *config) {
   // Collapse every reuse group: rewrite each non-representative channel's
   // allocation onto the representative's allocation and erase it. We iterate
   // config->groups directly -- the source of truth for what must be collapsed
@@ -2425,7 +2433,6 @@ void replaceBufferReuse(triton::FuncOp funcOp, ReuseConfig *config) {
           }
         }
 
-        // If all representatives fail, emit error and crash
         if (!reinter) {
           channel->getAllocOp()->emitError(
               "Failed to allocate TMEM buffer: out of bounds. "
@@ -2434,8 +2441,7 @@ void replaceBufferReuse(triton::FuncOp funcOp, ReuseConfig *config) {
               << channel->uniqID << ", offset: " << offset;
           repCh->getAllocOp()->emitRemark(
               "Representative channel that caused the failure");
-          llvm_unreachable(
-              "TMEM allocation out of bounds - no SMEM fallback available");
+          return failure();
         }
 
         LLVM_DEBUG({
@@ -2457,6 +2463,7 @@ void replaceBufferReuse(triton::FuncOp funcOp, ReuseConfig *config) {
       channel->defunct = true;
     }
   }
+  return success();
 }
 
 // Resolve the planner `buffer.id` carried by a channel buffer value. The id is
@@ -2865,7 +2872,7 @@ LogicalResult insertAsyncComm(
           << "'). Its producer most likely lives inside a ttng.subtiled_region "
              "whose shared per-tile buffer position was consumed by another "
              "channel; this subtiled-region channel topology is not supported.";
-      llvm_unreachable("insertAsyncComm: null producer for channel");
+      return failure();
     }
     auto producerBlock = frontSrcOp->getBlock();
     Operation *headProducer = nullptr;
@@ -2895,7 +2902,7 @@ LogicalResult insertAsyncComm(
           << "'). Its consumer most likely lives inside a ttng.subtiled_region "
              "whose shared per-tile buffer position was consumed by another "
              "channel; this subtiled-region channel topology is not supported.";
-      llvm_unreachable("insertAsyncComm: null consumer for channel");
+      return failure();
     }
     auto consumerBlock = frontDstOp->getBlock();
     Operation *headConsumer = nullptr;
@@ -3400,7 +3407,7 @@ LogicalResult insertAsyncComm(
               }
             }
             os << " ]";
-            llvm::report_fatal_error(llvm::Twine(
+            funcOp.emitError(llvm::Twine(
                 "TMEM reuse group with >= 3 buffers has no unique "
                 "dependency-chain order: the shared TMEM slot's producers and "
                 "consumers are not totally ordered, so a correct reuse barrier "
@@ -3409,6 +3416,7 @@ LogicalResult insertAsyncComm(
                 "e.g. ensure dk reads dsT before dq overwrites the shared "
                 "slot." +
                 detail));
+            return failure();
           }
           if (verifyReuseGroupCrossPartition(group)) {
             // A5: cross-partition dependency-chain reuse (e.g. FA-bwd
@@ -3497,7 +3505,7 @@ LogicalResult insertAsyncComm(
                 auto *curConsumer = ordered[i]->getDstOp();
                 if (prevConsumer->getBlock() == curConsumer->getBlock() &&
                     !appearsBefore(prevConsumer, curConsumer)) {
-                  llvm::report_fatal_error(
+                  curConsumer->emitError(
                       "N-buffer reuse group: producer and consumer orderings "
                       "are "
                       "inconsistent. Producer order has channel " +
@@ -3506,6 +3514,7 @@ LogicalResult insertAsyncComm(
                       ", but consumer order is reversed. This would cause a "
                       "deadlock in the intra-iteration reuse dependency "
                       "chain.");
+                  return failure();
                 }
               }
               // Find masterChannel's position in the ordered list.
@@ -4452,13 +4461,15 @@ LogicalResult insertAsyncComm(
             auto cbIt =
                 earlyTokenIt->second.consumerBarriers.find(earlyToken.first);
             if (cbIt != earlyTokenIt->second.consumerBarriers.end()) {
-              if (elidedCompletionArrival.contains(earlyChannelForReuseSync))
-                llvm::report_fatal_error(
+              if (elidedCompletionArrival.contains(earlyChannelForReuseSync)) {
+                funcOp.emitError(
                     llvm::Twine(
                         "intra-iteration reuse sync would wait on channel ") +
                     llvm::Twine(earlyChannelForReuseSync->uniqID) +
                     "'s consumer barrier, but its completion arrival was "
                     "elided by the whole-TMEM-overwrite proof");
+                return failure();
+              }
               Value cbar =
                   getBarrierForPipelineStage(builder, cbIt->second, bufferIdx);
               Value phI32 = builder.createWithAsyncTaskIds<arith::ExtUIOp>(
@@ -4527,13 +4538,15 @@ LogicalResult insertAsyncComm(
             auto wcbIt =
                 wrapTokenIt->second.consumerBarriers.find(wrapToken.first);
             if (wcbIt != wrapTokenIt->second.consumerBarriers.end()) {
-              if (elidedCompletionArrival.contains(wrapCh))
-                llvm::report_fatal_error(
+              if (elidedCompletionArrival.contains(wrapCh)) {
+                funcOp.emitError(
                     llvm::Twine(
                         "wrap-around reuse sync would wait on channel ") +
                     llvm::Twine(wrapCh->uniqID) +
                     "'s consumer barrier, but its completion arrival was "
                     "elided by the whole-TMEM-overwrite proof");
+                return failure();
+              }
               Value cbar =
                   getBarrierForPipelineStage(builder, wcbIt->second, bufferIdx);
               Value phI32 = builder.createWithAsyncTaskIds<arith::ExtUIOp>(
@@ -4684,7 +4697,7 @@ LogicalResult insertAsyncComm(
       // A wrong phase here is a silent wrong answer, so these are compile
       // errors in release builds too.
       if (!useAccumulatorFlag)
-        llvm::report_fatal_error(
+        return headProducer->emitError(
             "whole-overwrite TMEM reuse: no loop-carried MMA useAccumulator "
             "flag to reconstruct the sibling's phase from");
 
@@ -4702,7 +4715,7 @@ LogicalResult insertAsyncComm(
             headProducer->getAttrOfType<IntegerAttr>(tt::kLoopStageAttrName);
         if (!siblingStage || !ownerStage ||
             siblingStage.getInt() - ownerStage.getInt() != 1)
-          llvm::report_fatal_error(
+          return sibProducer->emitError(
               "whole-overwrite TMEM reuse: the sibling must be scheduled "
               "exactly one stage after its owner");
 
@@ -6212,7 +6225,7 @@ LogicalResult doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
     if (group->channels.empty())
       continue;
     if (group->channels[0]->getNumBuffers() > 1 && !verifyReuseGroup1(group))
-      llvm::report_fatal_error(
+      return funcOp.emitError(
           "SMEM circular reuse group is ill-formed: a multi-buffered reuse "
           "group requires all producers/consumers of its logical buffers to be "
           "in the same basic block");
@@ -6503,7 +6516,8 @@ LogicalResult doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
 
   foldLocalLoads(funcOp);
   cleanupTmemTokens(funcOp);
-  replaceBufferReuse(funcOp, &config);
+  if (failed(replaceBufferReuse(funcOp, &config)))
+    return failure();
 
   // Realize allocation.reuseTarget annotations from the memory planner:
   // rewrite TMA staging allocs into memdesc_reinterpret views of their
