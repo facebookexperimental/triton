@@ -18,7 +18,8 @@ import torch
 try:
     from triton.language.extra.tlx.inductor.torchtlx_next import (api, compose, configs, default_configs, inductor,
                                                                   partition, rewrite, semantic, strategy, tiling)
-    from triton.language.extra.tlx.inductor.torchtlx_next.lower import GemmConfig, RowConfig, Strategy, lower, region
+    from triton.language.extra.tlx.inductor.torchtlx_next.lower import (GemmConfig, RowConfig, Strategy, _axis_groups,
+                                                                        lower, region)
     from triton.language.extra.tlx.inductor.torchtlx_next.emit import render
     from triton.language.extra.tlx.inductor.torchtlx_next.schedule import Channel, Task, Writer
     from triton.language.extra.tlx.inductor.torchtlx_next.storage import Buffer, Space
@@ -945,6 +946,38 @@ class TestFrontEnd(unittest.TestCase):
         x = torch.randn(8, 16)
         with self.assertRaises(NotImplementedError):
             semantic.trace(lambda x: aten.var_mean.correction(x, None, correction=0, keepdim=True)[0], (x, ))
+
+    def test_erf_gelu_bias_grad_and_baddbmm(self):
+
+        def fn(x, w, g, bw, bb):
+            hf = aten._to_copy.default(aten.mm.default(x, w), dtype=torch.float32)
+            erf = aten.add.Tensor(aten.erf.default(aten.mul.Tensor(hf, 0.7)), 1)
+            db = aten.squeeze.dim(aten.sum.dim_IntList(g, [1], True, dtype=torch.float32), 1)
+            gelu = aten.mul.Tensor(aten.mul.Tensor(hf, 0.5), erf)
+            return gelu, db, aten.baddbmm.default(aten.unsqueeze.default(bb, 1), g, bw)
+
+        gen = torch.Generator().manual_seed(7)
+        inputs = (torch.randn(64, 128, generator=gen).bfloat16(), torch.randn(128, 64, generator=gen).bfloat16(),
+                  torch.randn(2, 64, 128, generator=gen).bfloat16(), torch.randn(2, 128, 64, generator=gen).bfloat16(),
+                  torch.randn(2, 64, generator=gen).bfloat16())
+        prog = semantic.trace(fn, inputs)
+        self.assertIn("erf", {op.fn for op in prog.ops if isinstance(op, semantic.Map)})
+        self.assertEqual(len(prog.contracts()), 2)
+        for got, want in zip(semantic.evaluate(prog, inputs), fn(*inputs)):
+            torch.testing.assert_close(got.float(), want.float(), atol=6e-2, rtol=2e-2)
+
+    def test_row_kernels_split_by_axes_and_reduced_axis(self):
+
+        def fn(x, w):
+            xf = aten._to_copy.default(x, dtype=torch.float32)
+            row = aten.sum.dim_IntList(xf, [1], True)
+            col = aten.sum.dim_IntList(aten.mul.Tensor(xf, row), [0])
+            return row, col, aten._to_copy.default(w, dtype=torch.bfloat16)
+
+        prog = semantic.trace(fn, (torch.randn(64, 128).bfloat16(), torch.randn(32, 128)))
+        groups = _axis_groups(prog, [op for op in prog.ops if not isinstance(op, semantic.Contract)])
+        self.assertEqual(len(groups), 3)
+        self.assertTrue(all(len({op.axes for op in g if isinstance(op, semantic.Reduce)}) <= 1 for g in groups))
 
 
 @unittest.skipUnless(HAS_NEXT, _WHY)

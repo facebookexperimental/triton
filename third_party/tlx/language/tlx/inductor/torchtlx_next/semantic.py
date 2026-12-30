@@ -211,6 +211,7 @@ _POINTWISE = {
     aten.relu.default: "relu",
     aten.neg.default: "neg",
     aten.exp.default: "exp",
+    aten.erf.default: "erf",
     aten.tanh.default: "tanh",
     aten.silu.default: "silu",
     aten.add.Scalar: "add",
@@ -320,12 +321,13 @@ _KWARGS: dict[Any, dict[str, Callable[[Any], bool]]] = {
     },
     aten.mean.dim: {"dtype": lambda v: v is None},
     aten.var_mean.correction: {"dim": lambda v: True, "correction": lambda v: True, "keepdim": lambda v: True},
-    aten.sum.dim_IntList: {"dtype": lambda v: v is None},
+    aten.sum.dim_IntList: {"dtype": lambda v: v in (None, torch.float32)},
     aten.add.Tensor: {"alpha": lambda v: v == 1},
     aten.sub.Tensor: {"alpha": lambda v: v == 1},
     aten.add.Scalar: {"alpha": lambda v: v == 1},
     aten.sub.Scalar: {"alpha": lambda v: v == 1},
     aten.addmm.default: {"beta": lambda v: v == 1, "alpha": lambda v: v == 1},
+    aten.baddbmm.default: {"beta": lambda v: v == 1, "alpha": lambda v: v == 1},
     aten.clone.default: {"memory_format": lambda v: v in (None, torch.preserve_format, torch.contiguous_format)},
     aten._scaled_mm.default: {
         "bias": lambda v: True, "scale_result": lambda v: v is None, "out_dtype": lambda v: True, "use_fast_accum":
@@ -421,6 +423,17 @@ def _handle(b: _Builder, node: torch.fx.Node, env: dict[torch.fx.Node, Any]) -> 
         b.raw_ops.append(("alias", dict(out=name, x=x)))
         b.alias_of[name] = x
         return name
+    if t == aten.squeeze.dim:
+        x = args[0]
+        d = list(b.dims[x])
+        i = args[1] % len(d)
+        if d[i] is not None:
+            raise NotImplementedError(f"{t}: only size-1 dims are supported")
+        del d[i]
+        b.dims[name], b.dtypes[name] = d, b.dtypes[x]
+        b.raw_ops.append(("alias", dict(out=name, x=x)))
+        b.alias_of[name] = x
+        return name
     if t == aten.unsqueeze.default:
         x = args[0]
         d = list(b.dims[x])
@@ -447,11 +460,11 @@ def _handle(b: _Builder, node: torch.fx.Node, env: dict[torch.fx.Node, Any]) -> 
         return _scaled_mm(b, name, args,
                           {k: env[v] if isinstance(v, torch.fx.Node) else v
                            for k, v in node.kwargs.items()})
-    if t == aten.addmm.default:
+    if t in (aten.addmm.default, aten.baddbmm.default):
         beta = node.kwargs.get("beta", args[3] if len(args) > 3 else 1)
         alpha = node.kwargs.get("alpha", args[4] if len(args) > 4 else 1)
         if beta != 1 or alpha != 1:
-            raise NotImplementedError(f"addmm with beta={beta}, alpha={alpha}")
+            raise NotImplementedError(f"{t} with beta={beta}, alpha={alpha}")
         # ATen rounds once: out = round(acc_fp32 + bias), so the add runs in fp32 before a single cast.
         mm = b.contract(name, args[1], args[2], torch.float32)
         bias = b.emit("map", b.fresh(), list(b.dims[args[0]]), torch.float32, fn="cast", args=[args[0]])
@@ -470,7 +483,11 @@ def _handle(b: _Builder, node: torch.fx.Node, env: dict[torch.fx.Node, Any]) -> 
         return b.emit("map", name, dims, out_dtype, fn=_POINTWISE[t], args=list(args))
     if t in (aten.mean.dim, aten.sum.dim_IntList):
         keepdim = len(args) > 2 and args[2]
-        return _reduce(b, name, "mean" if t == aten.mean.dim else "sum", args[0], args[1], keepdim, out_dtype)
+        x = args[0]
+        if node.kwargs.get("dtype") is not None and b.dtypes[x] != out_dtype:
+            # sum(x, dtype=d) converts x to d before accumulating.
+            x = b.emit("map", b.fresh(), list(b.dims[x]), out_dtype, fn="cast", args=[x])
+        return _reduce(b, name, "mean" if t == aten.mean.dim else "sum", x, args[1], keepdim, out_dtype)
     if t == aten.var_mean.correction:
         # Kept as two reductions, the second over the centered square: the form the composition rules know
         # (the mean feeds the variance), not a fused one-pass statistic.
@@ -740,7 +757,7 @@ def trace(fn: Callable[..., Any], example_inputs: Sequence[torch.Tensor],
 
 _EVAL_UNARY = {
     "rsqrt": torch.rsqrt, "sqrt": torch.sqrt, "sigmoid": torch.sigmoid, "relu": torch.relu, "neg": torch.neg, "exp":
-    torch.exp, "tanh": torch.tanh, "silu": torch.nn.functional.silu,
+    torch.exp, "erf": torch.erf, "tanh": torch.tanh, "silu": torch.nn.functional.silu,
     # Approximate realizations evaluate as the exact function they bound.
     "sigmoid_approx": torch.sigmoid, "silu_approx": torch.nn.functional.silu
 }
