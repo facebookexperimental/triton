@@ -75,6 +75,15 @@ allocates global scratch, emits `ttng.tensormap_create` and
   counted in the capture estimate. A device descriptor is not a function
   argument, so it is not counted there.
 
+When a block creates several device descriptors in a row (for example A and B
+in a load partition), the TMA lowering pass (`batchTensormapReleases`) then
+sinks their acquires below the last create, so the creates share one release
+fence: all but the last copy their descriptor with plain stores, and the last
+issues `fence.proxy.tensormap::generic.release.gpu` for the whole run. Creates
+that can run more than once (in a loop, or in a noinline helper) keep their own
+`tensormap.cp_fenceproxy` and acquire, because each rewrite of the descriptor
+slot must be ordered after earlier TMA reads of the old descriptor.
+
 `auto_tma` device mode produces device descriptors
 ([Auto-TMA Promotion](AutoTMAPromotion.md)).
 
