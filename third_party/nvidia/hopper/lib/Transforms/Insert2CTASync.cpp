@@ -829,6 +829,10 @@ struct Insert2CTASync : public impl::NVGPUInsert2CTASyncBase<Insert2CTASync> {
           rewriter.create<ttng::InvalBarrierOp>(invalView);
         }
         rewriter.create<ttg::LocalDeallocOp>(barrierAlloc);
+        // The peer arrives on these barriers remotely: initialize them in the
+        // entry block even when the specialization follows an early return.
+        Operation *insertAfter = nullptr;
+        triton::moveBarrierInitsToEntryBlock(barrierAlloc, insertAfter);
         phaseScope = wsOp->getParentOp();
       } else {
         // Post-WS path, MMA in a partition region (IsolatedFromAbove):
@@ -851,6 +855,10 @@ struct Insert2CTASync : public impl::NVGPUInsert2CTASyncBase<Insert2CTASync> {
           rewriter.create<ttng::InvalBarrierOp>(invalView);
         }
         rewriter.create<ttg::LocalDeallocOp>(barrierAlloc);
+        // The peer arrives on these barriers remotely: initialize them in the
+        // entry block even when the specialization follows an early return.
+        Operation *insertAfter = nullptr;
+        triton::moveBarrierInitsToEntryBlock(barrierAlloc, insertAfter);
 
         // Capture barrier into WarpSpecializeOp partition regions.
         auto partOp = wsOp.getPartitionOp();
@@ -916,6 +924,8 @@ struct Insert2CTASync : public impl::NVGPUInsert2CTASyncBase<Insert2CTASync> {
           lifetimeAnchor = lifetimeAnchor->getParentOp();
         barrierAlloc = triton::createBarrierAlloc(
             lifetimeAnchor, /*numBarriers=*/1, /*arriveCount=*/2);
+        Operation *insertAfter = nullptr;
+        triton::moveBarrierInitsToEntryBlock(barrierAlloc, insertAfter);
         phaseScope = lifetimeAnchor->getParentOp();
 
         if (!isInDefaultRegion(mma, wsOp)) {
