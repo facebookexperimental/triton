@@ -251,6 +251,44 @@ def _with_free_maps(prog: Program, ops: list, near: dict[str, frozenset[str]]) -
     return [op for op in prog.ops if op.out in need]
 
 
+def _axis_groups(prog: Program, ops: list) -> list[list]:
+    """``ops`` split into independent dataflow components, merged when they walk the same axes: one row kernel
+    each (e.g. a prologue norm and an unrelated weight cast cannot share one [m, n] walk)."""
+    parent = {op.out: op.out for op in ops}
+
+    def find(v: str) -> str:
+        while parent[v] != v:
+            v = parent[v]
+        return v
+
+    for op in ops:
+        for i in op.inputs:
+            if i in parent:
+                parent[find(i)] = find(op.out)
+    axes: dict[str, set[str]] = {}
+    for op in ops:
+        axes.setdefault(find(op.out), set()).update(a for v in (op.out, *op.inputs) for a in prog.values[v].axes)
+    key = {root: frozenset(a) for root, a in axes.items()}
+    groups: dict[frozenset[str], list] = {}
+    for op in ops:
+        groups.setdefault(key[find(op.out)], []).append(op)
+    return [part for g in groups.values() for part in _split_reduced_axes(g)]
+
+
+def _split_reduced_axes(ops: list) -> list[list]:
+    """A row kernel reduces one axis: reductions over another axis, and what follows them, run in a later row
+    kernel that reads the earlier one's stored values."""
+    axes = [op.axes for op in ops if isinstance(op, Reduce)]
+    if len(set(axes)) <= 1:
+        return [ops]
+    later: set[str] = set()
+    for op in ops:
+        if (isinstance(op, Reduce) and op.axes != axes[0]) or any(i in later for i in op.inputs):
+            later.add(op.out)
+    first = [op for op in ops if op.out not in later]
+    return [first, *_split_reduced_axes([op for op in ops if op.out in later])]
+
+
 def stream_partition(prog: Program, c1: Contract, c2: Contract) -> StreamPartition:
     near = nearest_contracts(prog)
     r1 = axis_roles(prog, c1)
@@ -287,6 +325,7 @@ _UNARY = {
     "relu": "tl.maximum({}, 0.0)",
     "neg": "-({})",
     "exp": "tl.exp({})",
+    "erf": "tl.math.erf({})",
     "silu": "(({0}) * tl.sigmoid({0}))",
     "sigmoid_approx": "_sigmoid_approx({})",
     "silu_approx": "(({0}) * _sigmoid_approx({0}))",
@@ -1875,22 +1914,23 @@ def lower(prog: Program, strategy: Strategy, limits: DeviceLimits = BLACKWELL_LI
         if not rest:
             return []
         rest = _with_free_maps(prog, rest, near)
-        mine = {op.out for op in rest}
-        row_stored = []
-        for v in sorted(mine, key=order.index):
-            if not near[v] and v not in fixed and v not in operands:
-                continue
-            if v in prog.outputs:
-                row_stored.append(v)
-            elif any(u.out not in mine for u in prog.users(v)):
-                row_stored.append(v)
-                scratch.append(v)
-                prog.input_layouts[v] = prog.values[v].axes
-        launches.append(
-            row_kernel(prog, rest, row_stored, f"torchtlx_next_k{len(launches)}", strategy.rows.get(key, default_rows),
-                       partials, configs.row_defaults))
-        row_ops[launches[-1].kernel.name] = tuple(op.fn for op in rest)
-        covered.update(mine)
+        for group in _axis_groups(prog, rest):
+            mine = {op.out for op in group}
+            row_stored = []
+            for v in sorted(mine, key=order.index):
+                if not near[v] and v not in fixed and v not in operands:
+                    continue
+                if v in prog.outputs:
+                    row_stored.append(v)
+                elif any(u.out not in mine for u in prog.users(v)):
+                    row_stored.append(v)
+                    scratch.append(v)
+                    prog.input_layouts[v] = prog.values[v].axes
+            launches.append(
+                row_kernel(prog, group, row_stored, f"torchtlx_next_k{len(launches)}",
+                           strategy.rows.get(key, default_rows), partials, configs.row_defaults))
+            row_ops[launches[-1].kernel.name] = tuple(op.fn for op in group)
+            covered.update(mine)
         return rest
 
     rows_after("")
