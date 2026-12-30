@@ -33,6 +33,31 @@ def _get_num_sms():
     return torch.cuda.get_device_properties("cuda").multi_processor_count
 
 
+# The SPLIT_K values of the full autotune space.
+_SPLIT_K_CHOICES = (1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 19, 24)
+
+
+def wave_fill_split_k(mn_tiles, k_tiles, num_sms, min_split):
+    """SPLIT_K >= min_split that best fills the last wave, keeping >= 4 K tiles per split.
+
+    A larger split must fill >3% more of its last wave than the current pick.
+    """
+    best, best_fill = min_split, 0.0
+    for sk in _SPLIT_K_CHOICES:
+        if sk < min_split:
+            continue
+        if k_tiles // sk < 4:
+            break
+        # An empty last split deadlocks the kernel.
+        if math.ceil(k_tiles / sk) * (sk - 1) >= k_tiles:
+            continue
+        ctas = mn_tiles * sk
+        fill = ctas / (math.ceil(ctas / num_sms) * num_sms)
+        if fill > best_fill * 1.03:
+            best, best_fill = sk, fill
+    return best
+
+
 def get_heuristic_config(M, N, K, num_sms=148, *, invariance=None, modeled=False):
     """
     Select optimal GEMM config based on problem shape characteristics.
@@ -236,12 +261,14 @@ def get_heuristic_config(M, N, K, num_sms=148, *, invariance=None, modeled=False
         mn_product = M * N
         is_large_output = mn_product >= 1_000_000  # ~1M elements in output
 
+        is_small_m = not is_large_output and M <= 96
         if is_large_output:
             block_m, block_n, block_k = 256, 128, 64
-            k_tiles = math.ceil(K / block_k)
+        elif is_small_m:
+            block_m, block_n, block_k = 64, 64, 128
         else:
             block_m, block_n, block_k = 128, 64, 128
-            k_tiles = math.ceil(K / block_k)
+        k_tiles = math.ceil(K / block_k)
 
         split_k = 1
         # Prefer lower Split-K values that still provide enough parallelism
@@ -249,6 +276,9 @@ def get_heuristic_config(M, N, K, num_sms=148, *, invariance=None, modeled=False
             if k_tiles >= sk and k_tiles // sk >= 4:
                 split_k = sk
                 break
+        if not is_large_output and split_k > 1:
+            # A small output leaves most SMs idle at SPLIT_K <= 8; split K until the CTAs fill the last wave.
+            split_k = wave_fill_split_k(math.ceil(M / block_m) * math.ceil(N / block_n), k_tiles, num_sms, split_k)
         # 256x128 tiles can fill the GPU where 256x256 tiles do not. Splitting K
         # then adds a pass over fp32 partials without occupying idle SMs.
         split_k_fills_no_sms = (split_k > 1 and is_large_output
@@ -284,13 +314,13 @@ def get_heuristic_config(M, N, K, num_sms=148, *, invariance=None, modeled=False
                     "BLOCK_SIZE_N": block_n,
                     "BLOCK_SIZE_K": block_k,
                     "GROUP_SIZE_M": select_group_size_m(M, N, block_m),
-                    "NUM_SMEM_BUFFERS": 4,
+                    "NUM_SMEM_BUFFERS": 6 if is_small_m else 4,
                     "NUM_TMEM_BUFFERS": 3,
-                    "NUM_MMA_GROUPS": 2,
+                    "NUM_MMA_GROUPS": 1 if is_small_m else 2,
                     "EPILOGUE_SUBTILE": 1,
                     "NUM_CTAS": 1,
                     "SPLIT_K": 1 if modeled else split_k,
-                    "INTERLEAVE_EPILOGUE": 1,
+                    "INTERLEAVE_EPILOGUE": 0 if is_small_m else 1,
                     "TAIL_SPLIT": tail_split,
                     "ctas_per_cga": None,
                     "pre_hook": matmul_tma_set_block_size_hook,

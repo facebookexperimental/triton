@@ -529,7 +529,9 @@ def get_heuristic_config(
 
     Rule 6: Undersaturated Small-Output
         - Condition: undersaturated AND MN < 1M
-        - Config: (128, 64, 128), 4 SMEM buffers
+        - Config: (128, 64, 128), 4 SMEM buffers; M <= 96: (64, 64, 128),
+          6 SMEM buffers, 1 MMA group
+        - SPLIT_K: grown until the CTAs fill the last wave
         - Use case: Small output matrices that don't saturate GPU
 
     Rule 7: GPU-Saturated General (Wide-N)
@@ -649,20 +651,24 @@ def get_heuristic_config(
             "INTERLEAVE_EPILOGUE": 1,
         }
     elif undersaturated and not is_large_output:
-        block_k = 128
+        is_small_m = M <= 96
+        block_m, block_n, block_k = (64 if is_small_m else 128), 64, 128
         split_k = _select_split_k(K, block_k)
+        if split_k > 1:
+            split_k = sm100.wave_fill_split_k(
+                _math.ceil(M / block_m) * _math.ceil(N / block_n), _math.ceil(K / block_k), num_sms, split_k)
         # Rule 6: Undersaturated Small-Output
         config = {
-            "BLOCK_SIZE_M": 128,
-            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_M": block_m,
+            "BLOCK_SIZE_N": block_n,
             "BLOCK_SIZE_K": block_k,
-            "NUM_SMEM_BUFFERS": 4,
+            "NUM_SMEM_BUFFERS": 6 if is_small_m else 4,
             "NUM_TMEM_BUFFERS": 3,
-            "NUM_MMA_GROUPS": 2,
+            "NUM_MMA_GROUPS": 1 if is_small_m else 2,
             "EPILOGUE_SUBTILE": 1,
             "NUM_CTAS": 1,
             "SPLIT_K": split_k,
-            "INTERLEAVE_EPILOGUE": 1,
+            "INTERLEAVE_EPILOGUE": 0 if is_small_m else 1,
         }
 
     # Rules 1b (AI <= 1.5), 3, 4 and 7: every remaining shape is saturated, so
