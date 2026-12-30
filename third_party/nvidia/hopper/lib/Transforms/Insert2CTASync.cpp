@@ -451,6 +451,9 @@ insertSyncBeforeMMA(ttng::MMAv5OpInterface mma, Value barrierAlloc,
       return failure();
     // Each CTA waited for its own operand loads, so a cluster barrier also
     // tells the leader that the peer's tiles have landed.
+    // As below, a register-written B half needs its fence before the arrive.
+    if (mma->hasAttr(ttng::AttrTwoCTARegisterBName))
+      ttng::FenceAsyncSharedOp::create(builder, loc, /*bCluster=*/true);
     ttng::ClusterArriveOp::create(builder, loc, /*relaxed=*/false);
     ttng::ClusterWaitOp::create(builder, loc);
     LDBG("Inserted cluster barrier before MMA at " << loc);
@@ -484,6 +487,8 @@ insertSyncBeforeMMA(ttng::MMAv5OpInterface mma, Value barrierAlloc,
       builder, loc, remoteBarType, barrierView, leaderRank);
 
   // Both CTAs arrive on leader's barrier (count=1 each, total=2).
+  if (mma->hasAttr(ttng::AttrTwoCTARegisterBName))
+    ttng::FenceAsyncSharedOp::create(builder, loc, /*bCluster=*/true);
   ttng::ArriveBarrierOp::create(builder, loc, remoteBar, /*count=*/1u);
 
   // Only leader CTA waits: pred = (ctaRank % 2 == 0).
