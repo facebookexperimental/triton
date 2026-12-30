@@ -26,6 +26,7 @@
 <a class="sub" href="#tlx-buffer-load">`tlx.buffer_load`</a>
 <a class="sub" href="#tlx-buffer-store">`tlx.buffer_store`</a>
 <a class="sub" href="#tlx-buffer-atomic-add">`tlx.buffer_atomic_add`</a>
+<a class="sub" href="#tlx-buffer-atomic-load">`tlx.buffer_atomic_load`</a>
 <a class="sub" href="#example-buffer-load-and-store">Example: buffer load and store</a>
 <a href="async-memory.html">Async memory access</a>
 <a href="async-compute.html">Tensor core operations</a>
@@ -95,6 +96,13 @@ tlx.buffer_store(
     ptr, offsets, value, mask=None, sem=None, scope=None, contiguity=1
 )</code></pre>
 <p><code>contiguity</code> is the same trusted per-thread adjacency width accepted by <code>buffer_load</code>; values greater than one also preserve the selected layout. The operation returns the values observed before the additions. FP16 and BF16 use packed two-element instructions. BF16 atomic addition is rejected on gfx942; FP16, FP32, FP64, int32, and int64 addition are supported by its buffer-atomic lowering. gfx950 and gfx1250 also implement BF16 addition; see the <a href="https://github.com/facebookexperimental/triton/blob/main/third_party/amd/lib/Dialect/TritonAMDGPU/IR/TargetFeatures.cpp" target="_blank" rel="noreferrer">target feature checks</a>. For FP16/BF16, <code>contiguity</code> must be at least two and any mask must be uniform for each adjacent pair. Compilation fails if mask analysis reduces the legal vector width below two.</p>
+<h2 id="tlx-buffer-atomic-load"><code>tlx.buffer_atomic_load</code></h2>
+<p>Atomically load a tensor through an AMD scalar resource descriptor. Masked-off and out-of-bounds elements read zero.</p>
+<pre><code class="language-python">result = tlx.buffer_atomic_load(
+    ptr, offsets, mask=None, sem=None, scope=None, load_all_lanes=False
+)</code></pre>
+<table><thead><tr><th>Argument</th><th>Type</th><th>Description</th></tr></thead><tbody><tr><td><code>ptr</code></td><td>scalar pointer</td><td>Base address in global memory.</td></tr><tr><td><code>offsets</code></td><td>i32 tensor</td><td>Per-element offsets from <code>ptr</code>, counted in elements.</td></tr><tr><td><code>mask</code></td><td>bool tensor, optional</td><td>When <code>mask[i]</code> is <code>False</code>, the element is not loaded.</td></tr><tr><td><code>sem</code></td><td>str, optional</td><td><code>&quot;acquire&quot;</code> by default, or <code>&quot;relaxed&quot;</code>.</td></tr><tr><td><code>scope</code></td><td>str, optional</td><td><code>&quot;cta&quot;</code>, <code>&quot;gpu&quot;</code> (the default), or <code>&quot;sys&quot;</code>.</td></tr><tr><td><code>load_all_lanes</code></td><td>bool</td><td>Load on every owner instead of broadcasting one owner's result.</td></tr></tbody></table>
+<p>By default, one thread loads each logical element and the compiler distributes that value to every register replicating the element. With <code>load_all_lanes=True</code>, every thread owning a register copy issues its own relaxed load, across lanes, waves and CTAs alike, so the result needs no shuffle, shared-memory broadcast, or barrier. Replicas may then observe different values while another agent is updating memory. Use that form only in a protocol that accepts it, such as repeating the load until each owner's copy carries an expected tag, and add whatever fence, barrier, or acquire the protocol requires before reading the published data. Pin <code>offsets</code> with <code>tlx.require_layout</code> when the owners matter.</p>
 <h2 id="example-buffer-load-and-store">Example: buffer load and store</h2>
 <pre><code class="language-python">import triton.language.extra.tlx as tlx
 

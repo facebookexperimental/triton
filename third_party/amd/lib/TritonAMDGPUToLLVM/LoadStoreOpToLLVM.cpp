@@ -2482,10 +2482,15 @@ struct BufferAtomicLoadOpConversion
     Value rsrcDesc =
         getResourceDescriptor(bufferEmitter, op.getPtr(), adaptor.getPtr());
 
-    // Only one thread loads each element; finalizeAtomicResults broadcasts
-    // its value so that every copy of the element agrees.
-    Value threadPred = emitRedundantThreadPredicateNonNull(
-        getFreeVariableMasks(resultTy), rewriter, loc, targetInfo);
+    // Only one thread loads each element by default; finalizeAtomicResults
+    // broadcasts its value so that every copy of the element agrees. With
+    // load_all_lanes there is no canonical owner, and the caller's mask is
+    // the only predicate.
+    Value threadPred =
+        op.getLoadAllLanes()
+            ? b.true_val()
+            : emitRedundantThreadPredicateNonNull(
+                  getFreeVariableMasks(resultTy), rewriter, loc, targetInfo);
     Type vecTy = LLVM::getVectorType(valueElemTy, 1);
     SmallVector<Value> loadedVals;
     for (size_t i = 0; i < offsetElems.size(); ++i) {

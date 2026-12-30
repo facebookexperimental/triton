@@ -85,3 +85,50 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     tt.return
   }
 }
+
+// -----
+
+// Every lane group of four and every wave holds its own copy of all sixteen
+// elements. load_all_lanes must not send non-owners to the out-of-bounds
+// offset or distribute the result through shared memory; the default load
+// below does both.
+
+#replicated = #ttg.linear<{register = [], lane = [[1], [2], [4], [8], [0], [0]], warp = [[0], [0]], block = []}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 64 : i32} {
+  // CHECK-LABEL: @buffer_atomic_load_all_lanes
+  // CHECK: %[[TRUE:.*]] = llvm.mlir.constant(true) : i1
+  // CHECK: llvm.select %[[TRUE]], %{{.*}}, %{{.*}} : i1, i32
+  // CHECK: llvm.call_intrinsic "llvm.amdgcn.raw.ptr.atomic.buffer.load"
+  // CHECK-NOT: !llvm.ptr<3>
+  // CHECK-NOT: rocdl.s.barrier
+  // CHECK-NOT: llvm.fence
+  // CHECK: llvm.return
+  tt.func @buffer_atomic_load_all_lanes(%ptr: !tt.ptr<i64>, %offsets: tensor<16xi32, #replicated>) -> tensor<16xi64, #replicated> {
+    %0 = amdg.buffer_atomic_load relaxed, gpu, %ptr[%offsets] {load_all_lanes = true} : !tt.ptr<i64> -> tensor<16xi64, #replicated>
+    tt.return %0 : tensor<16xi64, #replicated>
+  }
+
+  // The caller's mask is the only predicate on a load_all_lanes load.
+  // CHECK-LABEL: @buffer_atomic_load_all_lanes_masked_sys
+  // CHECK: llvm.select
+  // CHECK: llvm.call_intrinsic "llvm.amdgcn.raw.ptr.atomic.buffer.load"
+  // CHECK-NOT: !llvm.ptr<3>
+  // CHECK-NOT: rocdl.s.barrier
+  // CHECK-NOT: llvm.fence
+  // CHECK: llvm.return
+  tt.func @buffer_atomic_load_all_lanes_masked_sys(%ptr: !tt.ptr<i32>, %offsets: tensor<16xi32, #replicated>, %mask: tensor<16xi1, #replicated>) -> tensor<16xi32, #replicated> {
+    %0 = amdg.buffer_atomic_load relaxed, sys, %ptr[%offsets], %mask {load_all_lanes = true} : !tt.ptr<i32> -> tensor<16xi32, #replicated>
+    tt.return %0 : tensor<16xi32, #replicated>
+  }
+
+  // CHECK-LABEL: @buffer_atomic_load_replicated_canonical
+  // CHECK: llvm.select
+  // CHECK: llvm.call_intrinsic "llvm.amdgcn.raw.ptr.atomic.buffer.load"
+  // CHECK: rocdl.s.barrier
+  // CHECK: llvm.load %{{.*}} : !llvm.ptr<3> -> vector<1xi64>
+  // CHECK: llvm.return
+  tt.func @buffer_atomic_load_replicated_canonical(%ptr: !tt.ptr<i64>, %offsets: tensor<16xi32, #replicated>) -> tensor<16xi64, #replicated> {
+    %0 = amdg.buffer_atomic_load relaxed, gpu, %ptr[%offsets] : !tt.ptr<i64> -> tensor<16xi64, #replicated>
+    tt.return %0 : tensor<16xi64, #replicated>
+  }
+}

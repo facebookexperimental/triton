@@ -110,6 +110,37 @@ mask must be uniform for each adjacent pair. Compilation fails if mask analysis
 reduces the legal vector width below two.
 
 
+## `tlx.buffer_atomic_load`
+
+Atomically load a tensor through an AMD scalar resource descriptor. Masked-off
+and out-of-bounds elements read zero.
+
+```python
+result = tlx.buffer_atomic_load(
+    ptr, offsets, mask=None, sem=None, scope=None, load_all_lanes=False
+)
+```
+
+| Argument | Type | Description |
+|----------|------|-------------|
+| `ptr` | scalar pointer | Base address in global memory. |
+| `offsets` | i32 tensor | Per-element offsets from `ptr`, counted in elements. |
+| `mask` | bool tensor, optional | When `mask[i]` is `False`, the element is not loaded. |
+| `sem` | str, optional | `"acquire"` by default, or `"relaxed"`. |
+| `scope` | str, optional | `"cta"`, `"gpu"` (the default), or `"sys"`. |
+| `load_all_lanes` | bool | Load on every owner instead of broadcasting one owner's result. |
+
+By default, one thread loads each logical element and the compiler distributes
+that value to every register replicating the element. With
+`load_all_lanes=True`, every thread owning a register copy issues its own
+relaxed load, across lanes, waves and CTAs alike, so the result needs no
+shuffle, shared-memory broadcast, or barrier. Replicas may then observe
+different values while another agent is updating memory. Use that form only in
+a protocol that accepts it, such as repeating the load until each owner's copy
+carries an expected tag, and add whatever fence, barrier, or acquire the
+protocol requires before reading the published data. Pin `offsets` with
+`tlx.require_layout` when the owners matter.
+
 ## Example: buffer load and store
 
 ```python

@@ -2230,6 +2230,92 @@ def test_availability_buffer_atomic_bf16_rejects_gfx942():
         )
 
 
+@triton.jit
+def _buffer_atomic_load_kernel(ptr, output_ptr, LANES: tl.constexpr, SCOPE: tl.constexpr, LOAD_ALL_LANES: tl.constexpr):
+    # Sixteen elements, with every remaining lane and wave bit replicating them.
+    layout: tl.constexpr = tlx.layout(shape=((16, LANES * 4 // 16), (1, )), stride=((1, 0), (0, )))
+    offsets = tlx.require_layout(tl.arange(0, 16).to(tl.int32), layout)
+    values = tlx.buffer_atomic_load(
+        ptr,
+        offsets,
+        mask=offsets < 12,
+        sem="relaxed",
+        scope=SCOPE,
+        load_all_lanes=LOAD_ALL_LANES,
+    )
+    tl.store(output_ptr + offsets, values)
+
+
+@pytest.mark.parametrize(
+    "target,scope,load",
+    [
+        (GFX942, "gpu", r"buffer_load_dwordx2 .* sc1"),
+        (GFX942, "sys", r"buffer_load_dwordx2 .* sc0 sc1"),
+        (GFX950, "gpu", r"buffer_load_dwordx2 .* sc1"),
+        (GFX950, "sys", r"buffer_load_dwordx2 .* sc0 sc1"),
+        (GFX1250, "gpu", r"buffer_load_b64 .* scope:SCOPE_DEV"),
+        (GFX1250, "sys", r"buffer_load_b64 .* scope:SCOPE_SYS"),
+    ],
+    ids=["gfx942-gpu", "gfx942-sys", "gfx950-gpu", "gfx950-sys", "gfx1250-gpu", "gfx1250-sys"],
+)
+def test_buffer_atomic_load_all_lanes_replicated_compiles_amd(target, scope, load):
+    compiled = compile_for_target(
+        _buffer_atomic_load_kernel,
+        signature={"ptr": "*i64", "output_ptr": "*i64"},
+        constexprs={"LANES": target.warp_size, "SCOPE": scope, "LOAD_ALL_LANES": True},
+        target=target,
+    )
+    assert "amdg.buffer_atomic_load relaxed" in compiled.asm["ttgir"]
+    assert "load_all_lanes = true" in compiled.asm["ttgir"]
+    assert "llvm.amdgcn.raw.ptr.atomic.buffer.load" in compiled.asm["llir"]
+    assert re.search(load, compiled.asm["amdgcn"])
+    assert "s_barrier" not in compiled.asm["amdgcn"]
+
+
+def test_buffer_atomic_load_replicated_broadcasts_by_default():
+    compiled = compile_for_gfx950(
+        _buffer_atomic_load_kernel,
+        signature={"ptr": "*i64", "output_ptr": "*i64"},
+        constexprs={"LANES": 64, "SCOPE": "gpu", "LOAD_ALL_LANES": False},
+    )
+    assert "amdg.buffer_atomic_load relaxed" in compiled.asm["ttgir"]
+    assert "load_all_lanes = true" not in compiled.asm["ttgir"]
+    assert "s_barrier" in compiled.asm["amdgcn"]
+
+
+@triton.jit
+def _buffer_atomic_load_unpinned_kernel(ptr, output_ptr):
+    offsets = tl.arange(0, 64).to(tl.int32)
+    values = tlx.buffer_atomic_load(ptr, offsets)
+    tl.store(output_ptr + offsets, values)
+
+
+def test_buffer_atomic_load_unpinned_compiles_amd():
+    compiled = compile_for_gfx950(
+        _buffer_atomic_load_unpinned_kernel,
+        signature={"ptr": "*i32", "output_ptr": "*i32"},
+        constexprs={},
+    )
+    assert "amdg.buffer_atomic_load acquire" in compiled.asm["ttgir"]
+    assert "buffer_load_dword" in compiled.asm["amdgcn"]
+
+
+@triton.jit
+def _buffer_atomic_load_all_lanes_acquire_kernel(ptr, output_ptr):
+    offsets = tl.arange(0, 64).to(tl.int32)
+    values = tlx.buffer_atomic_load(ptr, offsets, sem="acquire", load_all_lanes=True)
+    tl.store(output_ptr + offsets, values)
+
+
+def test_buffer_atomic_load_all_lanes_rejects_acquire():
+    with pytest.raises(CompilationError, match="load_all_lanes requires relaxed semantics"):
+        compile_for_gfx950(
+            _buffer_atomic_load_all_lanes_acquire_kernel,
+            signature={"ptr": "*i32", "output_ptr": "*i32"},
+            constexprs={},
+        )
+
+
 def test_availability_buffer_load_to_local_rejects_gfx1250():
     with pytest.raises(RuntimeError, match="BufferLoadToLocal unsupported on target architecture"):
         compile_for_gfx1250(

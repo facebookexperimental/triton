@@ -1940,6 +1940,22 @@ void init_triton_tlx_ir(py::module_ &m) {
           py::arg("sem"), py::arg("scope"), py::arg("mask").none(),
           py::arg("contiguity"), py::arg("cluster_scope") = false)
       .def(
+          "create_buffer_atomic_load",
+          [](TritonOpBuilder &self, Value ptr, Value offsets,
+             tt::MemSemantic sem, tt::MemSyncScope scope,
+             std::optional<Value> mask, bool loadAllLanes) -> Value {
+            auto offsetsType = cast<RankedTensorType>(offsets.getType());
+            auto ptrType = cast<tt::PointerType>(ptr.getType());
+            auto resultType = RankedTensorType::get(offsetsType.getShape(),
+                                                    ptrType.getPointeeType(),
+                                                    offsetsType.getEncoding());
+            return self.create<ttag::BufferAtomicLoadOp>(
+                resultType, ptr, offsets, mask.value_or(Value()),
+                /*soffset=*/Value(), sem, scope, loadAllLanes);
+          },
+          py::arg("ptr"), py::arg("offsets"), py::arg("sem"), py::arg("scope"),
+          py::arg("mask").none(), py::arg("load_all_lanes") = false)
+      .def(
           "create_buffer_load_to_local",
           [](TritonOpBuilder &self, Value dest, Value ptr, Value offsets,
              std::optional<Value> mask, std::optional<Value> other,

@@ -596,7 +596,8 @@ BarrierStages getAtomicBarrierStages(MemSemantic semantic,
                                      bool hasResultBarrier);
 
 // Lane bits to clear when shuffling an atomic result from its issuing lane.
-// Returns nullopt when broadcasting the result requires shared memory.
+// Returns nullopt when broadcasting the result requires shared memory, and
+// zero when there is nothing to distribute.
 std::optional<int32_t> getAtomicResultShuffleMask(Value result);
 
 // Whether distributing an atomic result requires communication between CTAs.

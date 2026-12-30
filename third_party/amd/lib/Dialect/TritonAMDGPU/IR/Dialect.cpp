@@ -1885,10 +1885,16 @@ static LogicalResult verifyBufferAtomicLoadStoreType(Operation *op, Type ptr) {
   return success();
 }
 
+bool BufferAtomicLoadOp::loadsResultOnAllLanes() { return getLoadAllLanes(); }
+
 LogicalResult BufferAtomicLoadOp::verify() {
   if (getSem() != triton::MemSemantic::ACQUIRE &&
       getSem() != triton::MemSemantic::RELAXED)
     return emitOpError("only supports acquire and relaxed semantics");
+  // Without a result broadcast, an acquire would need a barrier of its own
+  // to cover the block. Ordering belongs to the caller's protocol.
+  if (getLoadAllLanes() && getSem() != triton::MemSemantic::RELAXED)
+    return emitOpError("load_all_lanes requires relaxed semantics");
   if (failed(
           verifyBufferScalarOffset(getOperation(), getSoffset(), getOffsets())))
     return failure();
