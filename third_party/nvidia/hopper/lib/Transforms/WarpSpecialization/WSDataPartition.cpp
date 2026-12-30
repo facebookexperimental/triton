@@ -27,8 +27,98 @@ namespace mlir {
 static const char *kDataPartitionAttrName = "tt.data_partition_factor";
 static const char *kDataPartitionIdAttrName = "tt.data_partition_id";
 
-static void remapAutoWSAnnotations(Operation *op, unsigned partition,
-                                   unsigned numPartitions) {
+// Calls `fn` on the buffer id of every well-formed channel in the op's
+// tt.autows annotation and writes back the ids it returns.
+static void mapAutoWSBufferIds(Operation *op,
+                               llvm::function_ref<unsigned(unsigned)> fn) {
+  auto attr = op->getAttrOfType<StringAttr>(kAutoWSAnnotationAttrName);
+  if (!attr)
+    return;
+  auto parsed = llvm::json::parse(attr.getValue());
+  if (!parsed) {
+    llvm::consumeError(parsed.takeError());
+    return;
+  }
+  auto *object = parsed->getAsObject();
+  if (!object)
+    return;
+
+  auto *channels = object->getArray(kAutoWSChannelsKey);
+  if (!channels)
+    return;
+
+  bool changed = false;
+  for (llvm::json::Value &channel : *channels) {
+    auto channelString = channel.getAsString();
+    if (!channelString)
+      continue;
+    std::string channelCopy = channelString->str();
+    SmallVector<StringRef, 5> fields;
+    StringRef(channelCopy).split(fields, ',');
+    if (fields.size() != kAutoWSChannelMinFields &&
+        fields.size() != kAutoWSChannelMaxFields)
+      continue;
+    unsigned oldId;
+    if (fields[kAutoWSChannelBufferIdField].getAsInteger(10, oldId))
+      continue;
+    unsigned newId = fn(oldId);
+    if (newId == oldId)
+      continue;
+    std::string newIdStr = std::to_string(newId);
+    fields[kAutoWSChannelBufferIdField] = newIdStr;
+    channel = llvm::join(fields, ",");
+    changed = true;
+  }
+  if (!changed)
+    return;
+
+  std::string serialized;
+  llvm::raw_string_ostream stream(serialized);
+  stream << *parsed;
+  op->setAttr(kAutoWSAnnotationAttrName,
+              StringAttr::get(op->getContext(), stream.str()));
+}
+
+// Give each slice of an annotated MMA its own buffer ids. An MMA that was not
+// sliced keeps its ids, so the new ids move past them when they would collide.
+static void remapSlicedBufferIds(triton::FuncOp funcOp,
+                                 unsigned numPartitions) {
+  if (numPartitions < 2)
+    return;
+  DenseSet<unsigned> keptIds;
+  SmallVector<std::pair<Operation *, unsigned>> sliced;
+  funcOp.walk([&](Operation *op) {
+    if (!op->hasAttr(kAutoWSAnnotationAttrName))
+      return;
+    if (auto id = op->getAttrOfType<IntegerAttr>(kDataPartitionIdAttrName))
+      sliced.push_back({op, id.getInt()});
+    else
+      mapAutoWSBufferIds(op, [&](unsigned id) {
+        keptIds.insert(id);
+        return id;
+      });
+  });
+
+  unsigned base = 0;
+  bool collides = false;
+  for (auto [op, partition] : sliced) {
+    unsigned p = partition;
+    mapAutoWSBufferIds(op, [&](unsigned id) {
+      collides |= keptIds.contains(id * numPartitions + p);
+      return id;
+    });
+  }
+  if (collides)
+    base = *llvm::max_element(keptIds) + 1;
+  for (auto [op, partition] : sliced) {
+    unsigned p = partition;
+    mapAutoWSBufferIds(
+        op, [&](unsigned id) { return base + id * numPartitions + p; });
+  }
+}
+
+static void remapAutoWSRole(Operation *op, unsigned partition,
+                            unsigned numPartitions) {
   auto attr = op->getAttrOfType<StringAttr>(kAutoWSAnnotationAttrName);
   if (!attr)
     return;
@@ -42,33 +132,6 @@ static void remapAutoWSAnnotations(Operation *op, unsigned partition,
     return;
 
   bool changed = false;
-  if (auto *channels = object->getArray(kAutoWSChannelsKey)) {
-    for (llvm::json::Value &channel : *channels) {
-      auto channelString = channel.getAsString();
-      if (!channelString)
-        continue;
-      SmallVector<StringRef, 5> fields;
-      StringRef(*channelString).split(fields, ',');
-      if (fields.size() != kAutoWSChannelMinFields &&
-          fields.size() != kAutoWSChannelMaxFields)
-        continue;
-      unsigned oldId;
-      if (fields[kAutoWSChannelBufferIdField].getAsInteger(10, oldId))
-        continue;
-      SmallVector<std::string, 5> remappedFields;
-      remappedFields.reserve(fields.size());
-      for (auto [index, field] : llvm::enumerate(fields)) {
-        if (index == kAutoWSChannelBufferIdField)
-          remappedFields.push_back(
-              std::to_string(oldId * numPartitions + partition));
-        else
-          remappedFields.push_back(field.str());
-      }
-      channel = llvm::join(remappedFields, ",");
-      changed = true;
-    }
-  }
-
   // A two-group FA forward pipeline alternates the single-buffer QK tiles:
   // QK0(next), PV1(previous), QK1(next), PV0(current).  The frontend marks
   // each contraction's role before data partitioning; once each contraction
@@ -1559,7 +1622,7 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
     setAsyncTaskIds(newOp, sliceTaskIds);
     newOp->setAttr(kDataPartitionIdAttrName, builder.getI32IntegerAttr(offset));
     if (numOfPartitions > 1 && isDotOrMMAv5Op(newOp))
-      remapAutoWSAnnotations(newOp, offset, numOfPartitions);
+      remapAutoWSRole(newOp, offset, numOfPartitions);
     if (numOfPartitions > 1 && isa<LocalAllocOp, ttng::TMEMAllocOp>(newOp)) {
       newOp->setLoc(appendToNameLoc(
           newOp->getLoc(), "_" + std::to_string(offset), op->getContext()));
@@ -2845,6 +2908,7 @@ bool doDataPartition(triton::FuncOp &funcOp, unsigned numConsumerGroups) {
     return false;
   }
 
+  remapSlicedBufferIds(funcOp, partitionScheme.numPartitions);
   serializeDataPartitionedOps(funcOp);
 
   // Make sure original ops are not used
