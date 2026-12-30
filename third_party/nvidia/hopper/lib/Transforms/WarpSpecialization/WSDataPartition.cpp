@@ -2627,6 +2627,19 @@ static bool mayConflict(const MemoryUses &a, const MemoryUses &b) {
   return false;
 }
 
+// Whether an op between `op` and `target` in their block may conflict with
+// `op`, so that moving `op` there would change what it reads.
+static bool crossesConflict(Operation *op, Operation *target) {
+  bool up = target->isBeforeInBlock(op);
+  Operation *begin = up ? target : op->getNextNode();
+  Operation *end = up ? op : target;
+  MemoryUses uses = getMemoryUses(op);
+  for (Operation *it = begin; it && it != end; it = it->getNextNode())
+    if (mayConflict(getMemoryUses(it), uses))
+      return true;
+  return false;
+}
+
 /// Reorder load ops within each basic block so that loads are sorted by the
 /// position of their earliest use in the same block. This ensures that after
 /// data partitioning, loads are placed closer to their first consumer.
@@ -2697,7 +2710,7 @@ static void reorderLoadsToFirstUse(triton::FuncOp &funcOp) {
         }
       }
 
-      if (canMove && curLoad != target)
+      if (canMove && curLoad != target && !crossesConflict(curLoad, target))
         curLoad->moveBefore(target);
     }
   });
