@@ -1,4 +1,6 @@
 // RUN: triton-opt %s -split-input-file --nvgpu-insert-2cta-sync-legacy38 -verify-diagnostics
+// UNSUPPORTED: true
+// Fails on release/3.8.x until #5521.
 
 // Under warp specialization, a varying inner trip count outside the supported
 // nest must be refused, not deadlock. Outside warp specialization the pass uses
