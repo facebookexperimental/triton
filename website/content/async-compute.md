@@ -173,6 +173,33 @@ kernel[grid](..., mma_desc_offset_add=True)
 
 The benefit is fewer instructions on the MMA-issuing warp, which matters when that warp's issue rate bounds the kernel. It pays off most with `tlx.async_tasks(less_reg_mma=True)` (see [Warp Specialization](warp-specialization.html)), which recomputes each descriptor at every MMA to keep register pressure down: with both on, each recomputation is a single add. Without `less_reg_mma`, LLVM can hoist the descriptors out of the loop, so the saving is smaller. Default False.
 
+## Native output width on Hopper
+
+On SM90, `tlx.async_dot(a_smem, b_smem, acc, valid_n=96)` can issue a native
+96-column WGMMA for a shared B tile with 128 logical columns. The result keeps
+its full logical shape. Columns before `valid_n` accumulate normally, and every
+remaining column is set to zero even when the input accumulator is nonzero.
+
+`valid_n` is an optional compile-time positive multiple of eight strictly
+smaller than the logical output width. It requires matching FP16 or BF16
+operands, shared B, an FP32 result, a single logical CTA, and a single WGMMA
+instruction tile along N. A may be held in registers or shared memory. Use
+`tlx.async_dot_wait` before consuming the result.
+
+## Reduction prefix on Hopper
+
+With distributed Triton tensors, `tlx.dot(a, b, acc, valid_n=112)` requests
+the same output-width contract and uses the normal synchronous dot pipeline.
+This call requires Hopper WGMMA lowering.
+
+`tlx.async_dot(a_smem, b_smem, acc, valid_k=96)` uses the first 96 elements
+along K of the two shared operands. It retains their full logical shapes and
+pitches. Values past `valid_k` do not participate in the dot.
+
+`valid_k` requires matching FP16 or BF16 shared operands on SM90. The prefix
+and logical K must be positive multiples of 16, and the prefix must be smaller
+than the logical reduction dimension.
+
 ## Explicit MFMA scheduling
 
 > `amd_scheduled_mfma` and `amd_mfma_commit` support **[gfx942, gfx950]**

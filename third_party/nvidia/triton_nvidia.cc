@@ -418,6 +418,7 @@ void init_triton_nvidia(py::module_ &m) {
     return mlir::triton::moduleRequestsMetaWarpSpecialization(mod);
   });
   m.attr("USE_META_WS_ATTR_NAME") = mlir::triton::kUseMetaWSAttrName.str();
+  m.attr("supports_tlx_sm90_dot_widths") = py::bool_(true);
 
   // TODO: could be done in python if we had a generic interface to set metadata
   m.def("set_nvvm_reflect_ftz", [](llvm::Module *mod) {
