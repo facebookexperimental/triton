@@ -316,7 +316,8 @@ def test_moe_mxfp4_w4a4_gfx1250_prepared_mixed_m(weights, slot_layout):
 def _serving_finalize_kernel(EXPERT_OUT, TOPK_WEIGHTS, TOPK_IDS, WEIGHT, OUTPUT, eps, local_start, num_local,
                              H: tl.constexpr, K: tl.constexpr, BLOCK_H: tl.constexpr):
     # sglang_meta_common FusedPostExpertNormWeightedSum (_post_expert_norm_weighted_sum_triton_kernel with validity, a
-    # norm weight and INPUT_SCALE), slots outside the local experts masked.
+    # norm weight and INPUT_SCALE), slots outside the local experts masked. Launch it with enable_tree_reduction=True:
+    # serving's upstream Triton sums the mean square as a tree.
     token = tl.program_id(0)
     cols = tl.arange(0, BLOCK_H)
     experts = tl.arange(0, K)
@@ -336,10 +337,13 @@ def _serving_finalize_kernel(EXPERT_OUT, TOPK_WEIGHTS, TOPK_IDS, WEIGHT, OUTPUT,
 
 @requires_gfx1250
 @pytest.mark.parametrize("id_range", [2, 1], ids=["half_local", "all_local"])
-def test_moe_mxfp4_w4a4_finalize_matches_serving(id_range):
+@pytest.mark.parametrize("T, prefill", [(96, False), (96, True), (2560, True)], ids=["tree", "fused", "list"])
+def test_moe_mxfp4_w4a4_finalize_matches_serving(id_range, T, prefill):
     """The prepared paths' finalize against serving's post-expert norm + weighted sum on the same expert rows (slot
-    rows t * topk + j). With every slot local, most tokens sum eight terms, so the summation order shows."""
-    T, start = 96, 32
+    rows t * topk + j). With every slot local, most tokens sum eight terms, so the summation order shows. The prefill
+    forms (light tokens on the slot-order kernel, the others on the tree path in the same launch or, above 16384
+    slots, from a listed grid) give the same bits."""
+    start = 32
     gen = torch.Generator(device="cuda").manual_seed(11)
     y = (torch.randn(T * _TOPK, _H, device="cuda", generator=gen) * 0.3).to(torch.bfloat16)
     norm = (torch.rand(_H, device="cuda", generator=gen) + 0.5).to(torch.bfloat16)
@@ -348,10 +352,10 @@ def test_moe_mxfp4_w4a4_finalize_matches_serving(id_range):
     wts = torch.softmax(torch.randn(T, _TOPK, device="cuda", generator=gen), -1)
     want = torch.empty(T, _H, dtype=torch.bfloat16, device="cuda")
     _serving_finalize_kernel[(T, )](y, wts, ids, norm, want, 1e-6, start, _E, H=_H, K=_TOPK,
-                                    BLOCK_H=triton.next_power_of_2(_H), num_warps=8)
+                                    BLOCK_H=triton.next_power_of_2(_H), num_warps=8, enable_tree_reduction=True)
     got = torch.empty_like(want)
     gfx1250_w4a4._finalize(T, y, norm, wts, ids, ids, ids, got, _H, start, _E, 1e-6, 0.0, TOP_K=_TOPK, HAS_NORM=True,
-                           BLOCK_H=triton.next_power_of_2(_H), SLOT_ROWS=True)
+                           BLOCK_H=triton.next_power_of_2(_H), SLOT_ROWS=True, prefill=prefill)
     diff = (got.float() - want.float()).abs()
     print(f"finalize vs serving: {(diff > 0).float().mean().item():.2e} of "
           f"outputs differ, max {diff.max().item():.3e}")
@@ -644,6 +648,55 @@ def test_moe_mxfp4_a8w4_gfx1250_shuffle16_layout(weights, T, start, use_norm, ro
     _assert_close(
         got, _reference(x, wts, ids, w13, s13, w2, s2, start, norm, 1e-8, 1.0, a8=True, serving=True,
                         serving_a8w4=True))
+
+
+@requires_gfx1250
+@pytest.mark.parametrize("T, start, use_norm, slot_layout", [(2048, 0, True, None), (2048, 64, False, False),
+                                                             (3072, 64, True, None)])
+def test_moe_mxfp4_a8w4_gfx1250_prefill(weights, T, start, use_norm, slot_layout):
+    """From 8192 slots the default A8W4 op runs the 128-row prefill GEMMs (tile-blocked FC1 output scales) and matches
+    serving's numerics: the list-row path and the routed path up to 16384 slots (one finalize launch), the routed
+    path with the listed heavy-token finalize above."""
+    w13, s13, w2, s2, norm = weights
+    gen = torch.Generator(device="cuda").manual_seed(T + start)
+    x, wts, ids = _routing(T, gen)
+    norm = norm if use_norm else None
+    got = moe_mxfp4_a8w4(x, wts, ids, *_shuffle16_weights(w13, s13, w2, s2), expert_start=start, post_norm_weight=norm,
+                         post_norm_eps=1e-8, post_norm_gain=1.0, slot_layout=slot_layout)
+    _assert_close(
+        got, _reference(x, wts, ids, w13, s13, w2, s2, start, norm, 1e-8, 1.0, a8=True, serving=True,
+                        serving_a8w4=True))
+
+
+@requires_gfx1250
+def test_moe_mxfp4_a8w4_gfx1250_prefill_h_not_256(weights):
+    """With H not a multiple of 256 (FC2's prefill tile), 8192 slots keep the small-tile configs."""
+    w13, s13 = weights[:2]
+    w2, s2 = _random_weights(_E, 384, _I, torch.Generator(device="cuda").manual_seed(5))
+    x, wts, ids = _routing(1024, torch.Generator(device="cuda").manual_seed(6))
+    got = moe_mxfp4_a8w4(x, wts, ids, *_shuffle16_weights(w13, s13, w2, s2), expert_start=0, routed_rows=100)
+    _assert_close(
+        got, _reference(x, wts, ids, w13, s13, w2, s2, 0, None, 1e-8, 1.0, a8=True, serving=True, serving_a8w4=True))
+
+
+@requires_gfx1250
+def test_grouped_gemm_mxfp_a8w4_small_blocked_scales_rejects_n():
+    """The tile-blocked SwiGLU scales need whole 8-byte pieces per row: N % 512 == 0."""
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp import gfx1250 as grouped
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp.gfx1250_small import grouped_gemm_mxfp_a8w4_small
+
+    n, k = 256, 512
+    x, xs, w, ws, split_sizes, gm, wn, wsn = _grouped_a8_inputs((100, ), n, k,
+                                                                torch.Generator(device="cuda").manual_seed(7),
+                                                                swiglu=True)
+    with pytest.raises(ValueError, match="N % 512 == 0"):
+        grouped_gemm_mxfp_a8w4_small(x, xs, _shuffle16_weight(wn), _n32k4_scale(wsn),
+                                     grouped.prepare_grouped_gemm_mxfp(split_sizes, gm, block_m=128),
+                                     torch.zeros(gm, n // 2, dtype=torch.float8_e4m3fn, device="cuda"),
+                                     out_scale=torch.zeros(4 * 128, n // 64, dtype=torch.uint8, device="cuda"),
+                                     epilogue="swiglu_mxfp8_interleaved", block_n=256, block_k=256, num_buffers=2,
+                                     num_warps=4, tiles_per_warp=(1, 4), weight_cache="none", weight_layout="shuffle16",
+                                     acc_epilogue=True, split_tdm=True, blocked_scales=True)
 
 
 @requires_gfx1250
