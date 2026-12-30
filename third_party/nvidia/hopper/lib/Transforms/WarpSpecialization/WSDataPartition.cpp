@@ -2554,6 +2554,79 @@ static std::optional<Attribute> getEffectiveSplatAttr(Value v) {
   return std::nullopt;
 }
 
+struct MemoryUse {
+  SideEffects::Resource *resource;
+  bool write;
+  Value base; // The allocation or kernel argument accessed, null if unknown.
+};
+using MemoryUses = SmallVector<MemoryUse>;
+
+static Value getMemoryBase(Value value) {
+  while (value) {
+    if (auto arg = dyn_cast<BlockArgument>(value))
+      return isa<triton::FuncOp>(arg.getOwner()->getParentOp()) ? value
+                                                                : Value();
+    Operation *def = value.getDefiningOp();
+    if (isa<LocalAllocOp, ttng::TMEMAllocOp>(def))
+      return def->getResult(0);
+    // Apart from allocations, an op that yields a memdesc is a view of its
+    // first operand.
+    if (!isa<MemDescType>(value.getType()) &&
+        !isa<MakeTensorDescOp, SplatOp, AddPtrOp, BroadcastOp, ReshapeOp,
+             ExpandDimsOp, TransOp, ConvertLayoutOp>(def))
+      return {};
+    value = def->getNumOperands() ? def->getOperand(0) : Value();
+  }
+  return {};
+}
+
+// Effects on memory other ops can see. Filling a buffer the op itself
+// allocates (ttg.local_alloc %src) is not one: its users carry an SSA edge.
+static MemoryUses getMemoryUses(Operation *op) {
+  // Awaits a CLC token, which already orders it; it reads no kernel memory.
+  if (isa<ttng::CLCReadOp>(op))
+    return {};
+  std::optional<SmallVector<MemoryEffects::EffectInstance>> effects =
+      getEffectsRecursively(op);
+  if (!effects)
+    return {{SideEffects::DefaultResource::get(), true, Value()}};
+  // An atomic can guard any memory, so nothing may pass it.
+  bool atomic = isa<AtomicRMWOp, AtomicCASOp>(op);
+  MemoryUses uses;
+  for (const MemoryEffects::EffectInstance &effect : *effects) {
+    if (effect.getValue() && effect.getValue().getDefiningOp() == op)
+      continue;
+    if (isa<MemoryEffects::Allocate>(effect.getEffect()))
+      continue;
+    uses.push_back({effect.getResource(),
+                    !isa<MemoryEffects::Read>(effect.getEffect()),
+                    atomic ? Value() : getMemoryBase(effect.getValue())});
+  }
+  return uses;
+}
+
+// The default resource stands for memory we know nothing about. Different
+// allocations never overlap. Different kernel arguments are assumed not to, so
+// a load may pass a store, but two stores keep their order: the second may be a
+// flag that publishes the first.
+static bool mayConflict(const MemoryUses &a, const MemoryUses &b) {
+  auto *any = SideEffects::DefaultResource::get();
+  for (const MemoryUse &x : a) {
+    for (const MemoryUse &y : b) {
+      if (!x.write && !y.write)
+        continue;
+      if (x.resource != y.resource && x.resource != any && y.resource != any)
+        continue;
+      bool distinct = x.base && y.base && x.base != y.base;
+      bool publishes =
+          x.write && y.write && distinct && isa<BlockArgument>(x.base);
+      if (!distinct || publishes)
+        return true;
+    }
+  }
+  return false;
+}
+
 /// Reorder load ops within each basic block so that loads are sorted by the
 /// position of their earliest use in the same block. This ensures that after
 /// data partitioning, loads are placed closer to their first consumer.
@@ -2657,6 +2730,8 @@ static void serializeDataPartitionedOps(triton::FuncOp &funcOp) {
       if (ids.size() < 2)
         return;
 
+      const DenseMap<Operation *, int64_t> slicedId = partitionId;
+
       // Auxiliary layout conversions are sometimes built explicitly instead
       // of through cloneAndSetResultType. Infer their partition from a unique
       // marked operand so users move with their producer.
@@ -2692,6 +2767,26 @@ static void serializeDataPartitionedOps(triton::FuncOp &funcOp) {
       // topological schedule guarantees SSA dominance while the partition id
       // remains the primary ordering key whenever dependencies permit it.
       DenseSet<Operation *> candidateSet(candidates.begin(), candidates.end());
+      // Memory order that SSA does not show. Two slices only touch their own
+      // part of a buffer, so their ops may be regrouped. Any other pair that
+      // conflicts keeps its order, including an op whose partition was only
+      // inferred, such as a flag store.
+      DenseMap<Operation *, SmallVector<Operation *>> orderedAfter;
+      SmallVector<std::pair<Operation *, MemoryUses>> memoryOps;
+      auto inDifferentSlices = [&](Operation *a, Operation *b) {
+        auto itA = slicedId.find(a), itB = slicedId.find(b);
+        return itA != slicedId.end() && itB != slicedId.end() &&
+               itA->second != itB->second;
+      };
+      for (Operation *op : candidates) {
+        MemoryUses uses = getMemoryUses(op);
+        if (uses.empty())
+          continue;
+        for (auto &[before, beforeUses] : memoryOps)
+          if (!inDifferentSlices(op, before) && mayConflict(beforeUses, uses))
+            orderedAfter[op].push_back(before);
+        memoryOps.push_back({op, std::move(uses)});
+      }
       DenseSet<Operation *> emitted;
       SmallVector<Operation *> ordered;
       ordered.reserve(candidates.size());
@@ -2710,6 +2805,10 @@ static void serializeDataPartitionedOps(triton::FuncOp &funcOp) {
                 return !def || !candidateSet.contains(def) ||
                        emitted.contains(def);
               });
+          ready = ready && llvm::all_of(orderedAfter.lookup(candidate),
+                                        [&](Operation *before) {
+                                          return emitted.contains(before);
+                                        });
           if (ready && (!best || key(candidate) < key(best)))
             best = candidate;
         }
