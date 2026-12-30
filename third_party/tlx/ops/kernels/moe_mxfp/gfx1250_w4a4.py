@@ -33,6 +33,11 @@ with shuffle16 weights) from ``_LIST_ROWS_MIN_SLOTS`` slots copies the quantized
 launch, which also writes a slot -> row map and the tile map), so both GEMMs read their activations by TDM and write
 list-order rows, and the finalize reads each slot's row through the map.
 
+Prefill (``moe_mxfp4_a8w4`` with shuffle16 weights and H % 256 == 0, from ``_PREFILL_MIN_SLOTS`` slots, T >= 1024
+at top-8) runs both GEMMs on 128-row tiles with ``_PREFILL_CFG`` (see the comment there). With the default slot
+layout it takes the list-row path up to ``_ROUTE_TILES_MAX_SLOTS`` slots when K / 32 is a power of two (otherwise
+the small-tile gather path) and the routed path above; with ``slot_layout=False`` it takes the routed path.
+
 The finalize computes each row's mean square for the post-norm with a tree reduction (``enable_tree_reduction``)
 and, for top-8 routing, sums each token's weighted terms in serving's order: pairwise over the slots,
 ((t0 + t1) + (t2 + t3)) + ((t4 + t5) + (t6 + t7)), with zero terms for slots outside the local experts.
@@ -523,14 +528,25 @@ def _w4a4_grouped_kernel(
 @triton.jit
 def _finalize_sorted_kernel(y_ptr, w_ptr, scores_ptr, ids_ptr, pos_ptr, group_base, out_ptr, H, local_start, num_local,
                             eps, gain, TOP_K: tl.constexpr, HAS_NORM: tl.constexpr, BLOCK_H: tl.constexpr,
-                            SLOT_ROWS: tl.constexpr = False, ROW_MAP: tl.constexpr = False):
+                            SLOT_ROWS: tl.constexpr = False, ROW_MAP: tl.constexpr = False, LIGHT: tl.constexpr = False,
+                            TREE_HEAVY: tl.constexpr = False, heavy_ptr=None):
     """The A16W4 op's finalize for expert-sorted stage-2 rows: slot s of local expert e reads row group_base[e] +
     pos[s] (with SLOT_ROWS, row s; with ROW_MAP, row pos[s]). Rounds as serving's FusedPostExpertNormWeightedSum: BF16
     rows times the BF16 norm weight, rounded to BF16; times rsqrt(mean square + eps), rounded to BF16; times the FP32
     routing weight, rounded to BF16; the top-k terms summed in FP32 in slot order (serving's order for at most two
     local slots per token; ``_finalize_tree_kernel`` matches it for any number with top-8 routing). Launched with
-    ``enable_tree_reduction=True``, the mean square sums the row as a tree."""
+    ``enable_tree_reduction=True``, the mean square sums the row as a tree. With LIGHT, only tokens ``_fin_light``
+    accepts (for them the slot-order sum equals serving's); each other token takes ``_finalize_tree_kernel``'s path
+    in this program with TREE_HEAVY, else is appended to heavy_ptr ([count, tokens...], count zeroed)."""
     m = tl.program_id(0)
+    if LIGHT:
+        if not _fin_light(scores_ptr, ids_ptr, m, local_start, num_local, TOP_K):
+            if TREE_HEAVY:
+                _fin_tree_token(y_ptr, w_ptr, scores_ptr, ids_ptr, pos_ptr, group_base, out_ptr, m.to(tl.int64), H,
+                                local_start, num_local, eps, gain, TOP_K, HAS_NORM, BLOCK_H, ROW_MAP, SLOT_ROWS)
+            else:
+                tl.store(heavy_ptr + 1 + tl.atomic_add(heavy_ptr, 1), m)
+            return
     offs = tl.arange(0, BLOCK_H)
     mask = offs < H
     if HAS_NORM:
@@ -553,6 +569,19 @@ def _finalize_sorted_kernel(y_ptr, w_ptr, scores_ptr, ids_ptr, pos_ptr, group_ba
                 y = (y * tl.rsqrt(tl.sum(y * y, axis=0) / H + eps)).to(tl.bfloat16).to(tl.float32)
             acc += (y * sc).to(tl.bfloat16).to(tl.float32)
     tl.store(out_ptr + m.to(tl.int64) * H + offs, acc.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _fin_light(scores_ptr, ids_ptr, m, local_start, num_local, TOP_K: tl.constexpr):
+    """Token m sums at most two local terms and every remote slot's weight is finite with a clear sign bit (+0, not
+    -0), so its remote zero terms are +0 and the slot-order sum from +0 equals serving's pairwise slot tree bit for bit
+    (one rounding at most; +0 terms only turn -0 into +0, as the +0 start does)."""
+    j = tl.arange(0, TOP_K)
+    e = tl.load(ids_ptr + m * TOP_K + j)
+    sc = tl.load(scores_ptr + m * TOP_K + j).to(tl.float32)
+    local = (e >= local_start) & (e < local_start + num_local)
+    odd = (~local) & ~((sc.to(tl.int32, bitcast=True) >= 0) & (sc < float("inf")))
+    return (tl.sum(local.to(tl.int32), axis=0) <= 2) & (tl.sum(odd.to(tl.int32), axis=0) == 0)
 
 
 @triton.jit
@@ -600,14 +629,9 @@ def _fin_pair(y_ptr, scores_ptr, ids_ptr, pos_ptr, group_base, m, j: tl.constexp
 
 
 @triton.jit
-def _finalize_tree_kernel(y_ptr, w_ptr, scores_ptr, ids_ptr, pos_ptr, group_base, out_ptr, H, local_start, num_local,
-                          eps, gain, TOP_K: tl.constexpr, HAS_NORM: tl.constexpr, BLOCK_H: tl.constexpr,
-                          SLOT_ROWS: tl.constexpr = False, ROW_MAP: tl.constexpr = False):
-    """``_finalize_sorted_kernel`` (same rows, roundings and arguments) with the top-8 terms summed as serving's
-    finalize sums its [8, H] tile along the slots: pairwise in slot order, ((t0 + t1) + (t2 + t3)) + ((t4 + t5) +
-    (t6 + t7)), slots outside the local experts as zero terms. Only local slots read a row."""
-    tl.static_assert(TOP_K == 8)
-    m = tl.program_id(0).to(tl.int64)
+def _fin_tree_token(y_ptr, w_ptr, scores_ptr, ids_ptr, pos_ptr, group_base, out_ptr, m, H, local_start, num_local, eps,
+                    gain, TOP_K: tl.constexpr, HAS_NORM: tl.constexpr, BLOCK_H: tl.constexpr, ROW_MAP: tl.constexpr,
+                    SLOT_ROWS: tl.constexpr):
     offs = tl.arange(0, BLOCK_H)
     mask = offs < H
     scale = tl.zeros((BLOCK_H, ), tl.float32)
@@ -625,11 +649,51 @@ def _finalize_tree_kernel(y_ptr, w_ptr, scores_ptr, ids_ptr, pos_ptr, group_base
     tl.store(out_ptr + m * H + offs, (lo + hi).to(out_ptr.dtype.element_ty), mask=mask)
 
 
-def _finalize(T, *args, **kw):
-    """The finalize launch (one program per token): ``_finalize_tree_kernel`` for top-8 routing, else
-    ``_finalize_sorted_kernel``."""
-    fin = _finalize_tree_kernel if kw["TOP_K"] == 8 else _finalize_sorted_kernel
-    fin[(T, )](*args, num_warps=8, enable_tree_reduction=True, **kw)
+@triton.jit
+def _finalize_tree_kernel(y_ptr, w_ptr, scores_ptr, ids_ptr, pos_ptr, group_base, out_ptr, H, local_start, num_local,
+                          eps, gain, TOP_K: tl.constexpr, HAS_NORM: tl.constexpr, BLOCK_H: tl.constexpr,
+                          SLOT_ROWS: tl.constexpr = False, ROW_MAP: tl.constexpr = False, heavy_ptr=None):
+    """``_finalize_sorted_kernel`` (same rows, roundings and arguments) with the top-8 terms summed as serving's
+    finalize sums its [8, H] tile along the slots: pairwise in slot order, ((t0 + t1) + (t2 + t3)) + ((t4 + t5) +
+    (t6 + t7)), slots outside the local experts as zero terms. Only local slots read a row. One token per program, or
+    with heavy_ptr the programs loop over the token list there ([count, tokens...])."""
+    tl.static_assert(TOP_K == 8)
+    if heavy_ptr is not None:
+        n = tl.load(heavy_ptr)
+        nxt = tl.load(heavy_ptr + 1 + tl.program_id(0))
+        for i in range(tl.program_id(0), n, tl.num_programs(0)):
+            m = nxt.to(tl.int64)
+            # The next token id is read ahead of this token's work (list entries past the count are never used).
+            nxt = tl.load(heavy_ptr + 1 + tl.minimum(i + tl.num_programs(0), n - 1))
+            _fin_tree_token(y_ptr, w_ptr, scores_ptr, ids_ptr, pos_ptr, group_base, out_ptr, m, H, local_start,
+                            num_local, eps, gain, TOP_K, HAS_NORM, BLOCK_H, ROW_MAP, SLOT_ROWS)
+    else:
+        _fin_tree_token(y_ptr, w_ptr, scores_ptr, ids_ptr, pos_ptr, group_base, out_ptr,
+                        tl.program_id(0).to(tl.int64), H, local_start, num_local, eps, gain, TOP_K, HAS_NORM, BLOCK_H,
+                        ROW_MAP, SLOT_ROWS)
+
+
+_TREE_PROGRAMS = 1024
+
+
+def _finalize(T, *args, prefill=False, heavy=None, **kw):
+    """The finalize (one program per token): ``_finalize_tree_kernel`` for top-8 routing, else
+    ``_finalize_sorted_kernel``. On the prefill path with top-8 routing, the sorted kernel takes the tokens whose
+    slot-order sum equals serving's (``_fin_light``) and the tree path the others: in the same program up to
+    ``_ROUTE_TILES_MAX_SLOTS`` slots; above, the light pass lists them in ``heavy`` (int32 [T + 1], first entry zeroed;
+    allocated when None) for a ``_TREE_PROGRAMS``-program tree grid."""
+    kw = dict(kw, num_warps=8, enable_tree_reduction=True)
+    if kw["TOP_K"] != 8:
+        _finalize_sorted_kernel[(T, )](*args, **kw)
+    elif not prefill:
+        _finalize_tree_kernel[(T, )](*args, **kw)
+    elif T * kw["TOP_K"] <= _ROUTE_TILES_MAX_SLOTS:
+        _finalize_sorted_kernel[(T, )](*args, LIGHT=True, TREE_HEAVY=True, **kw)
+    else:
+        if heavy is None:
+            heavy = torch.zeros(T + 1, dtype=torch.int32, device=args[0].device)
+        _finalize_sorted_kernel[(T, )](*args, LIGHT=True, heavy_ptr=heavy, **kw)
+        _finalize_tree_kernel[(min(T, _TREE_PROGRAMS), )](*args, heavy_ptr=heavy, **kw)
 
 
 class W4A4Weights(NamedTuple):
@@ -832,15 +896,17 @@ def _run_slots(x, topk_weights, ids, w13, w13_scale, w2, w2_scale, expert_start,
                                          K=K, TOP_K=topk, BLOCK_K=block_k,
                                          BLOCK_S=min(triton.next_power_of_2(num_valid),
                                                      4096), FP8=a8, ROUND_UP=shuffle16, num_warps=4)
-    block_m = 16 if expected_rows <= 8 * E else 32
+    list_rows = a8 and shuffle16 and num_valid >= _LIST_ROWS_MIN_SLOTS and (K // 32) & (K // 32 - 1) == 0
+    prefill = list_rows and _prefill(a8, shuffle16, num_valid, H)
+    block_m = _PREFILL_BLOCK_M if prefill else 16 if expected_rows <= 8 * E else 32
     hq = _alloc((num_valid, I if a8 else I // 2), qdt, dev)
-    hs = _alloc((num_valid, I // 32), torch.uint8, dev)
+    hs = _alloc((_hs_rows(num_valid, E, block_m, prefill), I // 32), torch.uint8, dev)
     y = _alloc((num_valid, H), torch.bfloat16, dev)
     gemm = small.grouped_gemm_mxfp_a8w4_small if a8 else small.grouped_gemm_mxfp_w4a4_small
     lay = dict(weight_layout="shuffle16") if shuffle16 else {}
     has_norm = post_norm_weight is not None
     # The copy kernel moves each row's K / 32 scale bytes as one power-of-two block.
-    if a8 and shuffle16 and num_valid >= _LIST_ROWS_MIN_SLOTS and (K // 32) & (K // 32 - 1) == 0:
+    if list_rows:
         xql = _alloc((num_valid, K), qdt, dev)
         xsl = _alloc((num_valid, K // 32), torch.uint8, dev)
         row_map = _alloc((num_valid, ), torch.int32, dev)
@@ -856,15 +922,18 @@ def _run_slots(x, topk_weights, ids, w13, w13_scale, w2, w2_scale, expert_start,
                                  BLOCK_K=1024 if K % 1024 == 0 else 512, BLOCK_M=block_m,
                                  MAX_TILES_PER_GROUP=tiles_per_group, num_warps=4)
         tmap = grouped.GroupedTileMap(meta0, meta1, count, num_valid, block_m)
-        gemm(xql, xsl, w13, w13_scale, tmap, hq, out_scale=hs, epilogue=_fc1_epilogue(a8, shuffle16),
-             **_small_cfg(1, expected_rows, E, a8, shuffle16), **_schedule(1, a8, shuffle16, num_valid), **lay)
-        gemm(hq, hs, w2, w2_scale, tmap, y, **_small_cfg(2, expected_rows, E, a8, shuffle16),
-             **_schedule(2, a8, shuffle16, num_valid), **lay)
+        if prefill:
+            cfg1, cfg2 = _PREFILL_CFG[1], _PREFILL_CFG[2]
+        else:
+            cfg1 = dict(_small_cfg(1, expected_rows, E, a8, shuffle16), **_schedule(1, a8, shuffle16, num_valid))
+            cfg2 = dict(_small_cfg(2, expected_rows, E, a8, shuffle16), **_schedule(2, a8, shuffle16, num_valid))
+        gemm(xql, xsl, w13, w13_scale, tmap, hq, out_scale=hs, epilogue=_fc1_epilogue(a8, shuffle16), **cfg1, **lay)
+        gemm(hq, hs, w2, w2_scale, tmap, y, **cfg2, **lay)
         _finalize(T, y,
                   post_norm_weight.contiguous() if has_norm else out,
                   topk_weights.to(torch.float32).contiguous(), ids, row_map, counts, out, H, expert_start, E,
                   float(post_norm_eps), float(post_norm_gain), TOP_K=topk, HAS_NORM=has_norm,
-                  BLOCK_H=triton.next_power_of_2(H), ROW_MAP=True)
+                  BLOCK_H=triton.next_power_of_2(H), ROW_MAP=True, prefill=prefill)
         return out
     tiles = small.SlotTiles(counts, slots, num_valid, block_m, topk, False)
     gemm(xq, xs, w13, w13_scale, tiles, hq, out_scale=hs, epilogue=_fc1_epilogue(a8, shuffle16),
@@ -943,19 +1012,56 @@ def _schedule(stage, a8, shuffle16, num_valid):
     return dict(peeled_drain=True, m_group=_M_GROUP if stage == 1 and num_valid >= _M_GROUP_MIN_ROWS else 1)
 
 
+# Prefill: from _PREFILL_MIN_SLOTS slots (T * topk), A8W4 with shuffle16 weights runs both GEMMs on 128-row tiles (one
+# tile map) as FlyDSL's prefill tile, 128 x 256 x 256 with 2 buffers and 4 waves, here as two 128-wide K subtiles
+# (<= 512 VGPRs, 2 workgroups per CU); tiles of at most 64 rows run the 64-row body. FC1 quantizes in registers,
+# writes the FP8 tile by tensor store and its scales tile-blocked: row-major, the 4 scale bytes per row of a tile
+# land in 128 cache lines, and those partial-line writes slowed the TDM loads of the workgroup sharing the CU. FC2
+# reads the blocked scales and writes each BF16 tile by tensor store.
+_PREFILL_MIN_SLOTS = 8192
+_PREFILL_BLOCK_M = 128
+_PREFILL_CFG = {
+    1:
+    dict(block_n=256, block_k=256, num_buffers=2, num_warps=4, mixed_m=True, weight_cache="none", m_group=16,
+         peeled_drain=True, k_subtiles=2, waves_per_eu=2, scalar_meta=True, b_row_pad=True, tiles_per_warp=(1, 4),
+         acc_epilogue=True, split_tdm=True, blocked_scales=True),
+    2:
+    dict(block_n=256, block_k=256, num_buffers=2, num_warps=4, mixed_m=True, weight_cache="none", m_group=16,
+         peeled_drain=True, k_subtiles=2, waves_per_eu=2, scalar_meta=True, b_row_pad=True, store_lds=True,
+         split_tdm=True, blocked_scales=True),
+}
+
+
+def _prefill(a8, shuffle16, num_valid, H):
+    # FC2's 256-column tiles need H % 256 (K and I are multiples of 512); other shapes keep the small-tile configs.
+    return a8 and shuffle16 and num_valid >= _PREFILL_MIN_SLOTS and H % 256 == 0
+
+
+def _hs_rows(num_valid, E, block_m, prefill):
+    """FC1 output scale rows: one per routed row, or on the prefill path (tile-blocked) a 128-row block per possible
+    tile."""
+    if prefill:
+        return max(num_valid, (triton.cdiv(num_valid, block_m) + min(E, num_valid) - 1) * block_m + 1)
+    return num_valid
+
+
 _ROUTE_TILES_MAX_SLOTS = 16384
 
 
-def _route(ids, expert_start, E, num_valid, block_m):
+def _route(ids, expert_start, E, num_valid, block_m, zeroed=0):
     """Each slot's rank in its local expert (pos, -1 for remote slots), the per-expert counts and the tile map (the
     tuple of ``a16w4._tile_map``). Up to ``_ROUTE_TILES_MAX_SLOTS`` slots, ``_route_tiles_kernel`` (one program per
-    local expert reads every slot); above, the atomic count on a zeroed buffer and ``a16w4._tile_map``."""
+    local expert reads every slot); above, the atomic count on a zeroed buffer and ``a16w4._tile_map``, the zero fill
+    covering ``zeroed`` more int32 after the counts, returned as a fourth value when ``zeroed`` > 0."""
     dev = ids.device
     pos = torch.empty(num_valid, dtype=torch.int32, device=dev)
     if num_valid > _ROUTE_TILES_MAX_SLOTS:
-        counts = torch.zeros(E, dtype=torch.int32, device=dev)
+        counts = torch.zeros(E + zeroed, dtype=torch.int32, device=dev)
+        extra, counts = counts[E:], counts[:E]
         a16w4._route_count_kernel[(triton.cdiv(num_valid, 1024), )](ids, pos, counts, num_valid, expert_start, E=E,
                                                                     BLOCK=1024, num_warps=4)
+        if zeroed:
+            return pos, counts, a16w4._tile_map(counts, num_valid, block_m), extra
         return pos, counts, a16w4._tile_map(counts, num_valid, block_m)
     max_tiles = triton.cdiv(num_valid, block_m) + E
     counts = torch.empty(E, dtype=torch.int32, device=dev)
@@ -982,7 +1088,14 @@ def _run_routed(x, topk_weights, ids, w13, w13_scale, w2, w2_scale, expert_start
     use_grouped = weights_prepared
     expected_rows = num_valid if routed_rows is None else routed_rows
     grouped_block_m = 128 if expected_rows > 512 and not (a8 or shuffle16) else (16 if expected_rows <= 8 * E else 32)
-    pos, split_sizes, tmap = _route(ids, expert_start, E, num_valid, grouped_block_m if use_grouped else cfg["BLOCK_M"])
+    prefill = use_grouped and _prefill(a8, shuffle16, num_valid, H)
+    if prefill:
+        grouped_block_m = _PREFILL_BLOCK_M
+    # The prefill finalize's heavy-token list ([count, tokens...]) shares the counts' zero fill.
+    zeroed = T + 1 if prefill and topk == 8 and num_valid > _ROUTE_TILES_MAX_SLOTS else 0
+    routed = _route(ids, expert_start, E, num_valid, grouped_block_m if use_grouped else cfg["BLOCK_M"], zeroed)
+    pos, split_sizes, tmap = routed[:3]
+    heavy = routed[3] if zeroed else None
     order = torch.empty(num_valid, dtype=torch.int64, device=dev)
     xq = _alloc((num_valid, K) if a8 else (num_valid, K // 2), torch.float8_e4m3fn if a8 else torch.uint8, dev)
     xs = _alloc((num_valid, K // 32), torch.uint8, dev)
@@ -1001,13 +1114,17 @@ def _run_routed(x, topk_weights, ids, w13, w13_scale, w2, w2_scale, expert_start
                                                                  SKIP_REMOTE=T > 128, FP8=a8, ROUND_UP=shuffle16,
                                                                  num_warps=place_warps or block_k // 64)
     hq = _alloc((num_valid, I) if a8 else (num_valid, I // 2), torch.float8_e4m3fn if a8 else torch.uint8, dev)
-    hs = _alloc((num_valid, I // 32), torch.uint8, dev)
+    hs = _alloc((_hs_rows(num_valid, E, grouped_block_m, prefill), I // 32), torch.uint8, dev)
     y = _alloc((num_valid, H), torch.bfloat16, dev)
     if use_grouped:
         gtm = grouped.GroupedTileMap(tmap[0], tmap[1], tmap[2], num_valid, grouped_block_m)
         kw = dict(tile_map=gtm, w_preshuffled=True, w_scale_preshuffled=True, rows_upper_bound=True)
         lay = dict(weight_layout="shuffle16") if shuffle16 else {}
-        if grouped_block_m == 128:
+        if prefill:
+            small.grouped_gemm_mxfp_a8w4_small(xq, xs, w13, w13_scale, gtm, hq, out_scale=hs,
+                                               epilogue=_fc1_epilogue(True, shuffle16), **_PREFILL_CFG[1], **lay)
+            small.grouped_gemm_mxfp_a8w4_small(hq, hs, w2, w2_scale, gtm, y, **_PREFILL_CFG[2], **lay)
+        elif grouped_block_m == 128:
             grouped.grouped_gemm_mxfp(xq, xs, w13, w13_scale, split_sizes, out=hq, out_scale=hs,
                                       epilogue="swiglu_mxfp4", act_quant="aiter", **kw)
             grouped.grouped_gemm_mxfp(hq, hs, w2, w2_scale, split_sizes, out=y, **kw)
@@ -1030,7 +1147,7 @@ def _run_routed(x, topk_weights, ids, w13, w13_scale, w2, w2_scale, expert_start
                   post_norm_weight.contiguous() if has_norm else out,
                   topk_weights.to(torch.float32).contiguous(), ids, pos, tmap[4], out, H, expert_start, E,
                   float(post_norm_eps), float(post_norm_gain), TOP_K=topk, HAS_NORM=has_norm,
-                  BLOCK_H=triton.next_power_of_2(H))
+                  BLOCK_H=triton.next_power_of_2(H), prefill=prefill, heavy=heavy)
         return out
     _launch(xq, xs, w13, w13_scale, hq, hs, None, tmap, I, K, True, cfg)
     tmap2 = tmap if cfg2["BLOCK_M"] == cfg["BLOCK_M"] else a16w4._tile_map(split_sizes, num_valid, cfg2["BLOCK_M"])
