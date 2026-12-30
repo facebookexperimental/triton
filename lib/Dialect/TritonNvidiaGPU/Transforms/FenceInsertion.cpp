@@ -1,3 +1,5 @@
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/UB/IR/UBOps.h"
 #include "triton/Analysis/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
@@ -39,14 +41,22 @@ public:
     mod.walk([&](DotOpInterface dotOp) {
       Value a = dotOp.getA();
       Value b = dotOp.getB();
+      // The peer CTA writes its half of a split register-built B, so those
+      // generic writes need a cluster-scoped proxy fence. Only the Meta autoWS
+      // 2-CTA split sets this tag.
+      auto mmaV5 = dyn_cast<MMAv5OpInterface>(dotOp.getOperation());
+      bool splitRegisterB = mmaV5 && mmaV5.getTwoCtas() &&
+                            dotOp->hasAttr(AttrTwoCTARegisterBName);
       SmallVector<Operation *> copyRegToSharedOpsA = findCopyRegToSharedOps(a);
-      SmallVector<Operation *> copyRegToSharedOpsB = findCopyRegToSharedOps(b);
+      SmallVector<Operation *> copyRegToSharedOpsB =
+          findCopyRegToSharedOps(b, /*throughControlFlow=*/splitRegisterB);
       if (copyRegToSharedOpsA.empty() && copyRegToSharedOpsB.empty())
         return WalkResult::advance();
 
+      bool cluster = splitRegisterB && !copyRegToSharedOpsB.empty();
       OpBuilder builder(dotOp);
       auto fence = FenceAsyncSharedOp::create(builder, dotOp.getLoc(),
-                                              /*bCluster=*/false);
+                                              /*bCluster=*/cluster);
       // If there is all the dependencies are outside of the loop try to hoist
       // the fence.
       while (auto loopOp = fence->getParentOfType<LoopLikeOpInterface>()) {
@@ -186,15 +196,19 @@ private:
   }
 
   // Return true if the operand depends on a copy from register to shared.
-  SmallVector<Operation *> findCopyRegToSharedOps(Value operand) {
+  // `throughControlFlow` also traces scf.if / scf.for results and arith.select,
+  // as main does for every operand.
+  SmallVector<Operation *>
+  findCopyRegToSharedOps(Value operand, bool throughControlFlow = false) {
     DenseSet<Value> visited;
     llvm::SetVector<Operation *> result;
-    findCopyRegToSharedOps(operand, visited, result);
+    findCopyRegToSharedOps(operand, visited, result, throughControlFlow);
     return result.takeVector();
   }
 
   void findCopyRegToSharedOps(Value operand, DenseSet<Value> &visited,
-                              llvm::SetVector<Operation *> &result) {
+                              llvm::SetVector<Operation *> &result,
+                              bool throughControlFlow) {
     // If the value has already been visited we can safely return false as we
     // would early return when true.
     if (visited.count(operand))
@@ -264,9 +278,32 @@ private:
           }
         }
       }
+      if (throughControlFlow && !isa<ttg::LocalAllocOp>(op) &&
+          !op->hasTrait<OpTrait::MemDescViewTrait>()) {
+        // An undefined buffer is never written.
+        if (isa<ub::PoisonOp>(op))
+          return;
+        SmallVector<Value> sources;
+        unsigned resultNum = cast<OpResult>(operand).getResultNumber();
+        if (auto selectOp = dyn_cast<arith::SelectOp>(op)) {
+          sources = {selectOp.getTrueValue(), selectOp.getFalseValue()};
+        } else if (auto ifOp = dyn_cast<scf::IfOp>(op)) {
+          sources = {ifOp.thenYield().getOperand(resultNum),
+                     ifOp.elseYield().getOperand(resultNum)};
+        } else if (auto forOp = dyn_cast<scf::ForOp>(op)) {
+          sources = {forOp.getInitArgs()[resultNum],
+                     forOp.getBody()->getTerminator()->getOperand(resultNum)};
+        } else {
+          // Conservatively assume a register write for other producers.
+          result.insert(op);
+        }
+        for (Value v : sources)
+          findCopyRegToSharedOps(v, visited, result, throughControlFlow);
+        return;
+      }
       // if it is not an alloc, iterate over the operands.
       for (auto v : op->getOperands()) {
-        findCopyRegToSharedOps(v, visited, result);
+        findCopyRegToSharedOps(v, visited, result, throughControlFlow);
       }
       return;
     }
@@ -280,18 +317,19 @@ private:
       assert(argNum != 0 && "induction var cannot be memdesc type");
       --argNum;
       // prologue
-      findCopyRegToSharedOps(forOp.getInitArgs()[argNum], visited, result);
+      findCopyRegToSharedOps(forOp.getInitArgs()[argNum], visited, result,
+                             throughControlFlow);
       // yield
       auto yieldOp = forOp.getBody()->getTerminator();
       Value v = yieldOp->getOperand(argNum);
-      findCopyRegToSharedOps(v, visited, result);
+      findCopyRegToSharedOps(v, visited, result, throughControlFlow);
       return;
     }
 
     // look through `ttg.warp_specialize`.
     if (auto wsOp = dyn_cast<ttg::WarpSpecializePartitionsOp>(argOwner)) {
       findCopyRegToSharedOps(wsOp.getExplicitCaptures()[argNum], visited,
-                             result);
+                             result, throughControlFlow);
       return;
     }
 
