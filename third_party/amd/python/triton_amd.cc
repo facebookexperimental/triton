@@ -171,6 +171,10 @@ void init_triton_amd_passes_ttgpuir(py::module_ &m) {
                      mlir::createTritonAMDGPUOptimizeDescriptorEncoding);
   ADD_PASS_WRAPPER_0("add_convert_to_tensor_ops",
                      mlir::createTritonAMDGPUConvertToTensorOps);
+  ADD_PASS_WRAPPER_0("add_expand_tdm_reduce",
+                     mlir::createTritonAMDGPUExpandTDMReduce);
+  ADD_PASS_WRAPPER_0("add_lower_global_reduce",
+                     mlir::createTritonAMDGPULowerGlobalReduce);
   ADD_PASS_OPTION_WRAPPER_1("add_dot_decompose_and_schedule",
                             mlir::createTritonAMDGPUDotDecomposeAndSchedule,
                             const std::string &);

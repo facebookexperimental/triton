@@ -47,6 +47,21 @@ static OpPrintingFlags getOpPrintingFlagsWithLoc() {
   return flags;
 }
 
+// True if NVWS conversion would stage a descriptor load through registers.
+static bool hasRegisterConsumedDescriptorLoad(triton::FuncOp funcOp) {
+  return funcOp
+      .walk([](triton::DescriptorLoadOp load) {
+        if (load->use_empty())
+          return WalkResult::advance();
+        Operation *user = *load->getUsers().begin();
+        bool toSmem =
+            load->hasOneUse() && user->getBlock() == load->getBlock() &&
+            isa<triton::gpu::LocalAllocOp, triton::gpu::LocalStoreOp>(user);
+        return toSmem ? WalkResult::advance() : WalkResult::interrupt();
+      })
+      .wasInterrupted();
+}
+
 // Returns an MMAv5 accumulator user nested in a region of the MMA's scf.for
 // (e.g. a flattened loop's epilogue tmem_load in an scf.if), or null.
 // handleOperandD treats every non-direct-child user as coming after the loop.
@@ -233,6 +248,14 @@ public:
     // partitions from PSM's no-MMA path and must keep specializing.
     if (getNestedAsyncTaskIds(funcOp).empty()) {
       LDBG("Warp specialization found no partitions to specialize. "
+           "Skipping.");
+      return bailOut(funcOp);
+    }
+
+    // One task: converting them makes same-task channels with no accumCnt.
+    if (getNestedAsyncTaskIds(funcOp).size() == 1 &&
+        hasRegisterConsumedDescriptorLoad(funcOp)) {
+      LDBG("Single-task function with a register-consumed descriptor load. "
            "Skipping.");
       return bailOut(funcOp);
     }

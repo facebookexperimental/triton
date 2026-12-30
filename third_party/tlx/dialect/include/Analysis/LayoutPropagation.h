@@ -32,6 +32,13 @@ inline bool isSupportedDotConstraintEncoding(Attribute encoding) {
 FailureOr<Attribute> getViewSourceLayout(Operation *viewOp,
                                          Attribute resultLayout);
 
+/// True for a memdesc_reinterpret whose result layout is pinned
+/// (#tlx.user_layout from local_reinterpret(..., layout=...)) when it changes
+/// rank, changes shared-memory element bitwidth, or has a different source
+/// pin. Layout propagation does not cross an independent view in either
+/// direction. Other reinterprets, including unpinned views, still propagate.
+bool isIndependentPinnedView(Operation *op);
+
 //===----------------------------------------------------------------------===//
 // LayoutEncoding
 //===----------------------------------------------------------------------===//

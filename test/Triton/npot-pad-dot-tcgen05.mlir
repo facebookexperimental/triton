@@ -266,7 +266,9 @@ tt.func @dot_scaled_nvfp4_k96(%pa: !tt.ptr<i8>, %ps: !tt.ptr<f8E4M3FN>, %pd: !tt
 
 // fp6 dot_scaled decomposes off tcgen05, so an NPOT K pads.
 // CHECK-LABEL: @dot_scaled_fp6_k96
-// CHECK: tt.dot_scaled {{.*}} : tensor<128x128xi8>, tensor<128x4xi8> * tensor<128x128xi8>, tensor<128x4xi8> -> tensor<128x128xf32>
+// CHECK: %[[ONE:.*]] = arith.constant dense<127> : tensor<128x4xi8>
+// CHECK: %[[SCALE:.*]] = tt.load %{{[^, ]+}}, %{{[^, ]+}}, %[[ONE]] : tensor<128x4x!tt.ptr<i8>>
+// CHECK: tt.dot_scaled %{{[^, ]+}} scale %[[SCALE]], %{{[^, ]+}} scale %[[SCALE]], {{.*}} : tensor<128x128xi8>, tensor<128x4xi8> * tensor<128x128xi8>, tensor<128x4xi8> -> tensor<128x128xf32>
 tt.func @dot_scaled_fp6_k96(%pa: !tt.ptr<i8>, %ps: !tt.ptr<i8>, %pd: !tt.ptr<f32>) {
   %sa = tt.splat %pa : !tt.ptr<i8> -> tensor<128x96x!tt.ptr<i8>>
   %a = tt.load %sa : tensor<128x96x!tt.ptr<i8>>

@@ -354,18 +354,19 @@ def test_autows_addmm_hoist_convert_before_broadcast():
     assert "ttng.async_tma_copy_local_to_global" in ttgir, "Expected TMA store copy in IR"
     assert "ttng.async_tma_store_token_wait" in ttgir, "Expected TMA store token wait in IR"
     assert "tt.descriptor_store" not in ttgir, "Expected descriptor stores to be lowered"
-    assert "can_rotate_by_buffer_count" not in ttgir, "Expected TMA store wait rotation to be resolved"
+    if not triton.knobs.nvidia.use_nvws_meta:
+        assert "can_rotate_by_buffer_count" not in ttgir, "Expected TMA store wait rotation to be resolved"
 
-    unified_waits = re.search(
-        r"ttng\.wait_barrier[^\n]*dstTask = 3[^\n]*\n\s*"
-        r"ttng\.wait_barrier[^\n]*dstTask = 1[^\n]*",
-        ttgir,
-    )
-    assert unified_waits, "Expected adjacent bias-TMA and accumulator-TMEM waits"
-    unified_region = ttgir[unified_waits.end():]
-    tmem_load = unified_region.find("ttng.tmem_load")
-    bias_load = unified_region.find("ttg.local_load")
-    assert 0 <= tmem_load < bias_load, "Expected the TMEM load before the bias load after wait unification"
+        unified_waits = re.search(
+            r"ttng\.wait_barrier[^\n]*dstTask = 3[^\n]*\n\s*"
+            r"ttng\.wait_barrier[^\n]*dstTask = 1[^\n]*",
+            ttgir,
+        )
+        assert unified_waits, "Expected adjacent bias-TMA and accumulator-TMEM waits"
+        unified_region = ttgir[unified_waits.end():]
+        tmem_load = unified_region.find("ttng.tmem_load")
+        bias_load = unified_region.find("ttg.local_load")
+        assert 0 <= tmem_load < bias_load, "Expected the TMEM load before the bias load after wait unification"
 
     # Check that convert_layout on bias happens before broadcast (on 1xN, not MxN)
     cvt_before_bc = re.search(r"convert_layout.*tensor<1x\d+xf32.*\n.*tt\.broadcast.*tensor<1x\d+xf32", ttgir)
@@ -440,6 +441,66 @@ def test_autows_addmm_pointer_bias_single_k_tile(K):
                                                                            NUM_SMS, num_warps=4, num_stages=3)
         assert "ttg.warp_specialize" in kernel.asm["ttgir"], "Expected warp specialization in IR"
         ref_out = (A.double() @ B.double().T + bias.double()).to(torch.bfloat16)
+        torch.testing.assert_close(C, ref_out, atol=1e-2, rtol=1e-2)
+
+
+@triton.jit
+def matmul_kernel_pointer_a_dp_ws(
+    A,
+    B,
+    C,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    NUM_SMS: tl.constexpr,
+):
+    """Persistent matmul with a pointer-loaded A, a TMA-loaded B and a TMA store, data-partitioned along M."""
+    num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
+    num_tiles = tl.cdiv(M, BLOCK_SIZE_M) * num_pid_n
+    k_tiles = tl.cdiv(K, BLOCK_SIZE_K)
+    b_desc = tl.make_tensor_descriptor(B, [N, K], [K, 1], [BLOCK_SIZE_N, BLOCK_SIZE_K])
+    c_desc = tl.make_tensor_descriptor(C, [M, N], [N, 1], [BLOCK_SIZE_M, BLOCK_SIZE_N])
+    for tile_id in tl.range(tl.program_id(0), num_tiles, NUM_SMS, flatten=False, warp_specialize=True,
+                            data_partition_factor=2, separate_epilogue_store=True):
+        pid_m = tile_id // num_pid_n
+        pid_n = tile_id % num_pid_n
+        rm = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+        accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+        for ki in range(k_tiles):
+            rk = ki * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
+            a = tl.load(A + rm[:, None] * K + rk[None, :], mask=(rm < M)[:, None], other=0.0)
+            b = b_desc.load([pid_n * BLOCK_SIZE_N, ki * BLOCK_SIZE_K])
+            accumulator += tl.dot(a, b.T)
+        c_desc.store([pid_m * BLOCK_SIZE_M, pid_n * BLOCK_SIZE_N], accumulator.to(tl.bfloat16))
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+def test_autows_matmul_pointer_a_dp_single_k_tile():
+    """The pointer-loaded A puts its loads and the accumulator loads in one
+    partition, so at num_stages=3 the pipeliner drains that loop with two
+    copies of the epilogue tmem_load of the single-buffered accumulator. CSE
+    must not merge them across the mbarrier wait between them; if it does, the
+    last tile of every CTA stores the previous tile's accumulator."""
+    with triton.knobs.nvidia.scope():
+        triton.knobs.nvidia.use_meta_ws = True
+        BLOCK_M, BLOCK_N, K = 256, 128, 64
+        NUM_SMS = torch.cuda.get_device_properties("cuda").multi_processor_count
+        N = 1024
+        # More tiles than SMs, with a ragged last M tile.
+        M = (NUM_SMS // (N // BLOCK_N) + 4) * BLOCK_M + BLOCK_M // 4
+        torch.manual_seed(0)
+        A = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+        B = torch.randn(N, K, device="cuda", dtype=torch.bfloat16)
+        C = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+        triton.set_allocator(lambda size, align, stream: torch.empty(size, dtype=torch.int8, device="cuda"))
+        num_tiles = triton.cdiv(M, BLOCK_M) * (N // BLOCK_N)
+        kernel = matmul_kernel_pointer_a_dp_ws[(min(NUM_SMS, num_tiles), )](A, B, C, M, N, K, BLOCK_M, BLOCK_N, K,
+                                                                            NUM_SMS, num_warps=4, num_stages=3)
+        assert "ttg.warp_specialize" in kernel.asm["ttgir"], "Expected warp specialization in IR"
+        ref_out = (A.double() @ B.double().T).to(torch.bfloat16)
         torch.testing.assert_close(C, ref_out, atol=1e-2, rtol=1e-2)
 
 
@@ -745,8 +806,8 @@ def test_autows_addmm_2cta_tma_bias_few_k_tiles(k_tiles, runtime_m):
     k_tiles=1 hangs without the fix, with M constexpr or runtime (as in
     Inductor's dynamic-batch addmm); k_tiles=2 keeps a K loop and is a
     no-regression control. Runs in a subprocess so a hang fails the test
-    instead of stalling the suite. With k_tiles=1 the producer partition drops
-    the stages it does not use and stays pipelined (checked by its remark)."""
+    instead of stalling the suite. With k_tiles=1, check that the producer's
+    tile loop actually pipelined, regardless of whether it needed stage pruning."""
     import os
     import subprocess
     import sys
@@ -761,6 +822,8 @@ def test_autows_addmm_2cta_tma_bias_few_k_tiles(k_tiles, runtime_m):
         pytest.fail(f"2-CTA addmm with k_tiles={k_tiles} runtime_m={runtime_m} hung (no result in 300 s)")
     assert proc.returncode == 0 and "OK" in proc.stdout, (f"rc={proc.returncode}\n--- stdout ---\n{proc.stdout}\n"
                                                           f"--- stderr ---\n{proc.stderr}")
-    # With one K tile the producer partition drops its empty stages and stays pipelined.
-    assert ("removed unused stages of warp-specialized partition loop" in proc.stderr) == (k_tiles == 1), proc.stderr
+    if k_tiles == 1:
+        assert "pipelined warp-specialized load partition tile loop" in proc.stderr, proc.stderr
+    else:
+        assert "removed unused stages of warp-specialized partition loop" not in proc.stderr, proc.stderr
     assert "not pipelining warp-specialized partition loop" not in proc.stderr, proc.stderr

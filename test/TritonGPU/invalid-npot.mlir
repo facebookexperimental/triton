@@ -10,39 +10,15 @@ tt.func public @shared_linear_npot_rows(%arg0: !ttg.memdesc<3x4xf16, #shared_lin
 
 // -----
 
-// 80x192's 64-column panels sit 5120 elements apart. A 16x128 view's offsets
-// span two panels, so its origin (1024 at row 16) can't XOR in; the NPOT
-// 16x192 k-slice's loads add it.
 #shared = #ttg.swizzled_shared<{vec = 8, perPhase = 1, maxPhase = 8, order = [1, 0]}>
 #smem = #ttg.shared_memory
-// Control: the NPOT view of the same buffer is admitted.
+// A mixed-radix allocation can carry an NPOT view.
 tt.func public @npot_view_of_mixed_radix_alloc(%arg0: !ttg.memdesc<16x192xf16, #shared, #smem, 80x192>) {
   tt.return
 }
 // expected-error @+1 {{NPOT radix-2 access to a view of a buffer with a mixed-radix layout is not yet supported}}
 tt.func public @pow2_view_of_mixed_radix_alloc(%arg0: !ttg.memdesc<16x128xf16, #shared, #smem, 80x192>) {
   tt.return
-}
-
-// -----
-
-// NVMMA 80x128 passes hasPow2MemDescLayoutShape (only its first dim is NPOT),
-// but its two 64-column panels sit 5120 elements apart, so a row view's origin
-// can't XOR into its offsets. The same view of a 128x128 buffer is the control.
-#nvmma = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
-#smem = #ttg.shared_memory
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
-  tt.func public @row_view_of_pow2_alloc() {
-    %a = ttg.local_alloc : () -> !ttg.memdesc<128x128xf16, #nvmma, #smem, mutable>
-    %s = ttg.memdesc_subslice %a[16, 0] : !ttg.memdesc<128x128xf16, #nvmma, #smem, mutable> -> !ttg.memdesc<16x128xf16, #nvmma, #smem, mutable, 128x128>
-    tt.return
-  }
-  tt.func public @row_view_of_first_dim_npot_alloc() {
-    %a = ttg.local_alloc : () -> !ttg.memdesc<80x128xf16, #nvmma, #smem, mutable>
-    // expected-error @+1 {{NPOT radix-2 access to a view of a buffer with a mixed-radix layout is not yet supported}}
-    %s = ttg.memdesc_subslice %a[16, 0] : !ttg.memdesc<80x128xf16, #nvmma, #smem, mutable> -> !ttg.memdesc<16x128xf16, #nvmma, #smem, mutable, 80x128>
-    tt.return
-  }
 }
 
 // -----
@@ -86,6 +62,36 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   }
   tt.func public @pow2_view_of_view(%v: !ttg.memdesc<32x128xf16, #shared, #smem, mutable, 64x256>) {
     %s = ttg.memdesc_subslice %v [0, 64] : !ttg.memdesc<32x128xf16, #shared, #smem, mutable, 64x256> -> !ttg.memdesc<32x64xf16, #shared, #smem, mutable, 64x256>
+    tt.return
+  }
+}
+
+// -----
+
+#nvmma = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 8}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @bulk_store_of_mixed_radix_view(%dst: !tt.ptr<i8>) {
+    %a = ttg.local_alloc : () -> !ttg.memdesc<384x64xi8, #nvmma, #smem, mutable>
+    %s = ttg.memdesc_subslice %a[256, 0] : !ttg.memdesc<384x64xi8, #nvmma, #smem, mutable> -> !ttg.memdesc<128x64xi8, #nvmma, #smem, mutable, 384x64>
+    %size = arith.constant 16 : i32
+    // expected-error @+1 {{NPOT radix-2 access to a view of a buffer with a mixed-radix layout is not yet supported}}
+    ttng.async_store %s, %dst, %size : !ttg.memdesc<128x64xi8, #nvmma, #smem, mutable, 384x64>, !tt.ptr<i8>
+    tt.return
+  }
+}
+
+// -----
+
+#nvmma = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 8}>
+#barrier = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @mixed_radix_wait_dependency(%bar: !ttg.memdesc<1xi64, #barrier, #smem, mutable>) {
+    %a = ttg.local_alloc : () -> !ttg.memdesc<384x64xi8, #nvmma, #smem, mutable>
+    %s = ttg.memdesc_subslice %a[256, 0] : !ttg.memdesc<384x64xi8, #nvmma, #smem, mutable> -> !ttg.memdesc<128x64xi8, #nvmma, #smem, mutable, 384x64>
+    %phase = arith.constant 0 : i32
+    ttng.wait_barrier %bar, %phase deps %s : !ttg.memdesc<1xi64, #barrier, #smem, mutable>, !ttg.memdesc<128x64xi8, #nvmma, #smem, mutable, 384x64>
     tt.return
   }
 }

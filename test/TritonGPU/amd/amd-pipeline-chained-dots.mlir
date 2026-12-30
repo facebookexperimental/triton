@@ -51,12 +51,14 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // CHECK: } {amdg.two_dot_schedule}
   // CHECK: tt.return
 
+  // The refill can overwrite a stage slot before the lagging warps read it.
   // PINGPONG-LABEL: tt.func @independent_scaled_dots
+  // PINGPONG-NOT: amdg.cond_barrier
   // PINGPONG: scf.for
-  // PINGPONG: rocdl.s.barrier
-  // PINGPONG: tt.dot_scaled
-  // PINGPONG: rocdl.s.setprio
-  // PINGPONG: tt.dot_scaled
+  // PINGPONG-NOT: rocdl.s.barrier
+  // PINGPONG-NOT: rocdl.s.setprio
+  // PINGPONG: scf.yield
+  // PINGPONG-NOT: amdg.cond_barrier
   // PINGPONG-NOT: amdg.two_dot_schedule
   // PINGPONG: tt.return
 

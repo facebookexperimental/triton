@@ -33,7 +33,8 @@ Value getLeaderCTAPredicate(ImplicitLocOpBuilder &b, uint32_t broadcastMask) {
 uint32_t getBlockBroadcastMask(Type type) {
   auto memDescTy = cast<ttg::MemDescType>(type);
   auto kBlock = StringAttr::get(type.getContext(), "block");
-  return toLinearLayout(memDescTy).getFreeVariableMasks().lookup(kBlock);
+  return toLinearLayoutIgnoringPadding(memDescTy).getFreeVariableMasks().lookup(
+      kBlock);
 }
 
 } // namespace
@@ -44,7 +45,8 @@ public:
     return isa<ttng::AsyncTMACopyGlobalToLocalOp,
                ttng::AsyncTMACopyLocalToGlobalOp, ttng::AsyncTMAGatherOp,
                ttng::AsyncTMAReduceOp, ttng::AsyncTMAScatterOp,
-               ttng::AsyncSharedStoreOp>(op);
+               ttng::AsyncSharedStoreOp, ttng::AsyncBulkCopyGlobalToLocalOp,
+               ttng::AsyncBulkCopyLocalToGlobalOp>(op);
   }
 
   bool isCLCOp(Operation *op) const override {
@@ -131,7 +133,11 @@ public:
     if (auto gatherOp = dyn_cast<ttng::AsyncTMAGatherOp>(op))
       if (gatherOp.getMulticast())
         mask = getBlockBroadcastMask(gatherOp.getResult().getType());
-    if (auto storeOp = dyn_cast<ttng::TMAStoreLikeOpInterface>(op))
+    if (auto bulkOp = dyn_cast<ttng::AsyncBulkCopyGlobalToLocalOp>(op)) {
+      if (bulkOp.getMulticast())
+        mask = getBlockBroadcastMask(bulkOp.getResult().getType());
+    }
+    if (auto storeOp = dyn_cast<ttng::AsyncStoreOpInterface>(op))
       mask = getBlockBroadcastMask(storeOp.getSrc().getType());
     if (op->hasAttr("allocation.size"))
       mask = getResultScratchBroadcastMask(op).value_or(mask);
@@ -266,6 +272,13 @@ public:
         info->operandEffects.emplace_back(RW::Write, copyOp.getResult(), "",
                                           ttg::SharedKind::Async);
     }
+    if (auto copyOp = dyn_cast<ttng::AsyncBulkCopyGlobalToLocalOp>(op)) {
+      info->pred = copyOp.getPred();
+      info->barriers.push_back(
+          {copyOp.getBarrier(), nullptr, /*count=*/0,
+           MemEffectsOpInfo::BarrierTrackingMode::EffectWrites,
+           /*txCount=*/-static_cast<int>(copyOp.getNumBytesPerCTA())});
+    }
     if (auto storeOp = dyn_cast<ttng::AsyncSharedStoreOp>(op)) {
       info->barriers.push_back(
           {storeOp.getBarrier(), nullptr, /*count=*/0,
@@ -287,7 +300,7 @@ public:
         info->operandEffects.emplace_back(RW::Write, tryCancelOp.getResult(),
                                           "", ttg::SharedKind::Async);
     }
-    if (isa<ttng::TMAStoreLikeOpInterface>(op)) {
+    if (isa<ttng::AsyncStoreOpInterface>(op)) {
       info->trackingKind = MemEffectsOpInfo::TrackingKind::CommitCount;
       info->commitKind = tti::CommitKind::TmaStore;
       info->implicitCommit = true;
@@ -319,6 +332,8 @@ public:
         info->operandEffects.emplace_back(RW::Write, gatherOp.getResult(), "",
                                           ttg::SharedKind::Async);
     }
+    if (auto storeOp = dyn_cast<ttng::AsyncBulkCopyLocalToGlobalOp>(op))
+      info->pred = storeOp.getPred();
     if (auto arriveOp = dyn_cast<ttng::ArriveBarrierOp>(op)) {
       info->pred = arriveOp.getPred();
       info->barriers.push_back(
@@ -338,7 +353,12 @@ public:
              it != info->operandEffects.end(); ++it)
           if (auto *buffer = std::get_if<Value>(&it->buffer);
               buffer && *buffer == value) {
-            effects.emplace_back(*it).operandName = name.str();
+            auto &effect = effects.emplace_back(*it);
+            effect.operandName = name.str();
+            effect.isTensorCoreARead =
+                isa<ttng::MMAv5OpInterface>(op) && name == "A" &&
+                isa<ttg::SharedMemorySpaceAttr>(
+                    cast<ttg::MemDescType>(value.getType()).getMemorySpace());
             break;
           }
       info->operandEffects = std::move(effects);
@@ -358,7 +378,8 @@ public:
     bool needsWgmma = false;
     module.walk([&](Operation *op) {
       if (isa<ttng::AsyncTMACopyLocalToGlobalOp, ttng::AsyncTMAReduceOp,
-              ttng::AsyncTMAScatterOp, ttng::TMAStoreWaitOp>(op))
+              ttng::AsyncTMAScatterOp, ttng::AsyncBulkCopyLocalToGlobalOp,
+              ttng::TMAStoreWaitOp>(op))
         needsTmaStore = true;
       if (isa<ttng::WarpGroupDotOp, ttng::WarpGroupDotWaitOp>(op))
         needsWgmma = true;

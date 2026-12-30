@@ -205,6 +205,8 @@ static const TTGIRToTLXMapping opMappings[] = {
      "GPU or system scope memory fence"},
     {"ttng.fence_async_shared", "tlx.fence(\"async_shared\")",
      "Memory fence for shared memory ordering"},
+    {"amdg.fence_async_shared", "tlx.fence(\"async_shared\")",
+     "Memory fence for shared memory ordering (AMD)"},
 
     // Remote memory operations
     {"ttng.map_to_remote_buffer", "tlx.remote_view",
@@ -2831,8 +2833,10 @@ void printSimplifiedOp(
     return;
   }
 
-  // ttng.fence_async_shared: emit tlx.fence("async_shared")
-  if (opName == "ttng.fence_async_shared") {
+  // ttng.fence_async_shared, amdg.fence_async_shared: emit
+  // tlx.fence("async_shared")
+  if (opName == "ttng.fence_async_shared" ||
+      opName == "amdg.fence_async_shared") {
     os << "tlx.fence(\"async_shared\")";
     printLocComment(op, os);
     return;
@@ -3601,8 +3605,8 @@ void printBlock(Block &block, llvm::raw_ostream &os,
               next[name.size()] == '_' &&
               std::all_of(next.begin() + name.size() + 1, next.end(),
                           [](char c) { return std::isdigit(c); });
-          StringRef rest = next.drop_front(name.size());
-          bool dotExpansion = next.starts_with(name) &&
+          StringRef rest = next;
+          bool dotExpansion = rest.consume_front(name) &&
                               (rest.consume_front("_shape_") ||
                                rest.consume_front("_stride_")) &&
                               !rest.empty() &&

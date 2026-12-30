@@ -20,6 +20,7 @@
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Tools/Sys/Dump.h"
 #include "triton/Tools/Sys/GetEnv.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Debug.h"
 //===----------------------------------------------------------------------===//
 // This file will create a schedule that will be handed over to the pipeline
@@ -38,13 +39,14 @@ namespace gpu {
 #define GEN_PASS_DEF_TRITONGPUPIPELINE
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h.inc"
 
-static void pipelineWgmma(ModuleOp moduleOp, unsigned numStages) {
+static void pipelineWgmma(ModuleOp moduleOp, unsigned numStages,
+                          int32_t ptxVersion) {
   SmallVector<scf::ForOp> loops;
   moduleOp->walk([&](scf::ForOp forOp) { loops.push_back(forOp); });
 
   for (scf::ForOp forOp : loops) {
     if (getNumStagesOrDefault(forOp, numStages) > 1)
-      mlir::triton::asyncLaunchDots(forOp);
+      mlir::triton::asyncLaunchDots(forOp, ptxVersion);
   }
 }
 
@@ -137,7 +139,7 @@ static bool needsCustomMetaWSEpiloguePeeling(scf::ForOp forOp) {
       .wasInterrupted();
 }
 
-static void expandLoops(ModuleOp moduleOp) {
+static void expandLoops(ModuleOp moduleOp, bool useMetaNVWS) {
   DenseSet<MaskOp> peeledMaskOps;
   auto processPeeledEpilogueOp = [&](RewriterBase &rewriter, Operation *op,
                                      bool isEpilogue) -> Operation * {
@@ -173,13 +175,15 @@ static void expandLoops(ModuleOp moduleOp) {
       hasWarpSpec = true;
     loops.push_back(forOp);
   });
-  auto metaWS = triton::isMetaWSEnabled(moduleOp);
+  bool metaWS = triton::isMetaWSEnabled(moduleOp) && !useMetaNVWS;
+  bool metaLikeWS = metaWS || useMetaNVWS;
   // The partition-type filter below exists to prune the loops that the extra
   // ScheduleLoops re-run re-staged. That re-run only happens on the 2-CTA path
   // (see CUDABackend.make_ttgir). On the 1-CTA path every partition loop still
   // carries its own valid post-WS schedule, so filtering there drops the
   // epilogue / epilogue_store loops and miscompiles the kernel.
   for (scf::ForOp forOp : loops) {
+    bool isLoadPartitionTileLoop = false;
     if (metaWS && triton::gpu::isPhysicalCluster(forOp) &&
         forOp->getParentOfType<triton::gpu::WarpSpecializeOp>()) {
       std::optional<StringRef> partitionType =
@@ -189,9 +193,12 @@ static void expandLoops(ModuleOp moduleOp) {
       if (*partitionType == "gemm") {
         if (!containsMMA(forOp))
           continue;
-      } else if (*partitionType != "load") {
+      } else if (*partitionType == "load") {
         // Load-worker loops carry their own software-pipeline schedule and
         // must be expanded to materialize the TMA prologue.
+        isLoadPartitionTileLoop = !forOp->getParentOfType<scf::ForOp>() &&
+                                  !forOp->getParentOfType<scf::WhileOp>();
+      } else {
         continue;
       }
     }
@@ -200,7 +207,7 @@ static void expandLoops(ModuleOp moduleOp) {
       continue;
     }
     // Skip pipelining when we have a single stage.
-    if (metaWS && schedule.getNumStages() == 1) {
+    if (metaLikeWS && schedule.getNumStages() == 1) {
       continue;
     }
 
@@ -240,7 +247,9 @@ static void expandLoops(ModuleOp moduleOp) {
         !forOp->getParentOfType<triton::gpu::WarpSpecializeOp>() &&
         !keepPredicateStage; // do not peel if we are testing the stage
                              // predication
-    if (metaWS)
+    if (useMetaNVWS && hasWarpSpec)
+      customEpiloguePeeling = true;
+    else if (metaWS)
       customEpiloguePeeling = useCustomMetaWSEpilogue;
 
     if (keepPredicateStage || customEpiloguePeeling) {
@@ -260,6 +269,12 @@ static void expandLoops(ModuleOp moduleOp) {
       continue;
     }
     forOp = *newForOp;
+    if (isLoadPartitionTileLoop &&
+        llvm::any_of(finalSchedule, [&](const auto &entry) {
+          return entry.second != finalSchedule.front().second;
+        })) {
+      forOp.emitRemark("pipelined warp-specialized load partition tile loop");
+    }
     if (customEpiloguePeeling) {
       mlir::triton::peelLoopEpilogue(forOp, processPeeledEpilogueOp);
     }
@@ -320,7 +335,7 @@ struct PipelinePass : public impl::TritonGPUPipelineBase<PipelinePass> {
     }
 
     // Apply the pipeline expansion.
-    expandLoops(moduleOp);
+    expandLoops(moduleOp, useMetaNVWS);
     if (dumpIntermediateSteps) {
       ::mlir::triton::tools::mlirDumpsOrDbgs()
           << "// -----// SoftwarePipeliner internal IR Dump After: "
@@ -331,7 +346,7 @@ struct PipelinePass : public impl::TritonGPUPipelineBase<PipelinePass> {
     // Cleanup the IR from the pipeline attributes.
     removePipeliningAttributes(moduleOp);
 
-    pipelineWgmma(moduleOp, numStages);
+    pipelineWgmma(moduleOp, numStages, ptxVersion);
 
     // schedule the waits
     mlir::triton::updateWaits(getOperation());
@@ -346,7 +361,7 @@ struct PipelinePass : public impl::TritonGPUPipelineBase<PipelinePass> {
       return signalPassFailure();
 
     {
-      auto metaWS = triton::isMetaWSEnabled(getOperation());
+      bool metaLikeWS = triton::isMetaWSEnabled(getOperation()) || useMetaNVWS;
       SmallVector<LoopLikeOpInterface> loops;
       bool hasWarpSpec = false;
       getOperation()->walk([&](scf::ForOp forOp) {
@@ -363,7 +378,7 @@ struct PipelinePass : public impl::TritonGPUPipelineBase<PipelinePass> {
       }
 
       // With Meta's warpspec, we are handling this in AutoWS.
-      if (!metaWS || !hasWarpSpec)
+      if (!metaLikeWS || !hasWarpSpec)
         for (auto loopOp : loops) {
           mlir::triton::pipelineTMAStores(loopOp);
         }

@@ -1,5 +1,11 @@
 #include "mlir/Transforms/Passes.h"
-#include "mlir/Conversion/Passes.h"
+#include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
+#include "mlir/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.h"
+#include "mlir/Conversion/IndexToLLVM/IndexToLLVM.h"
+#include "mlir/Conversion/NVVMToLLVM/NVVMToLLVM.h"
+#include "mlir/Conversion/ReconcileUnrealizedCasts/ReconcileUnrealizedCasts.h"
+#include "mlir/Conversion/SCFToControlFlow/SCFToControlFlow.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "passes.h"
@@ -81,9 +87,32 @@ void init_triton_passes_ttgpuir(py::module_ &m) {
                             createTritonGPUAssignLatencies, int, bool);
   ADD_PASS_OPTION_WRAPPER_2("add_schedule_loops", createTritonGPUScheduleLoops,
                             int, bool);
-  ADD_PASS_OPTION_WRAPPER_2("add_pipeline", createTritonGPUPipeline, int, bool);
-  ADD_PASS_OPTION_WRAPPER_1("add_warp_specialize",
-                            createTritonGPUAutomaticWarpSpecialization, int);
+  m.def(
+      "add_pipeline",
+      [](mlir::PassManager &pm, int numStages, bool dumpEnabled,
+         int32_t ptxVersion, bool useMetaNVWS) {
+        TritonGPUPipelineOptions options;
+        options.numStages = numStages;
+        options.dumpIntermediateSteps = dumpEnabled;
+        options.ptxVersion = ptxVersion;
+        options.useMetaNVWS = useMetaNVWS;
+        pm.addPass(createTritonGPUPipeline(options));
+      },
+      py::arg("pm"), py::arg("num_stages"), py::arg("dump_enabled"),
+      py::arg("ptx_version"), py::arg("use_meta_nvws") = false);
+  m.def(
+      "add_warp_specialize",
+      [](mlir::PassManager &pm, int numStages, bool useSemaphores,
+         bool useMetaPartitioner, int smemBudget) {
+        TritonGPUAutomaticWarpSpecializationOptions options;
+        options.numStages = numStages;
+        options.useSemaphores = useSemaphores;
+        options.useMetaPartitioner = useMetaPartitioner;
+        options.smemBudget = smemBudget;
+        pm.addPass(createTritonGPUAutomaticWarpSpecialization(options));
+      },
+      py::arg("pm"), py::arg("num_stages"), py::arg("use_semaphores") = false,
+      py::arg("use_meta_partitioner") = false, py::arg("smem_budget") = 0);
   ADD_PASS_WRAPPER_0("add_prefetch", createTritonGPUPrefetch);
   ADD_PASS_WRAPPER_0("add_accelerate_matmul", createTritonGPUAccelerateMatmul);
   ADD_PASS_WRAPPER_0("add_reorder_instructions",

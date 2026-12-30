@@ -21,6 +21,7 @@
  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#include "Dialect/NVWS/Transforms/Passes.h"
 #include "lib/Dialect/TritonGPU/Transforms/WarpSpecialization/PartitionAttrs.h"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -340,11 +341,29 @@ bool hoistTmemAlloc(ttng::TMEMAllocOp allocToHoist) {
   return true;
 }
 
+SetVector<int> getFallbackTmemOwnerPartition(ttng::TMEMAllocOp alloc) {
+  if (auto opt = getUniqueUserLoopAndMMA(alloc)) {
+    Operation *mma = opt->second.getOperation();
+    if (hasPartition(mma)) {
+      SetVector<int> mmaPartition = getPartitionIds(mma);
+      if (mmaPartition.size() == 1)
+        return mmaPartition;
+    }
+  }
+
+  SetVector<int> fallbackPartition;
+  fallbackPartition.insert(1);
+  return fallbackPartition;
+}
+
 } // namespace
 
 class NVWSHoistTmemStore
     : public impl::NVWSHoistTmemStoreBase<NVWSHoistTmemStore> {
 public:
+  using impl::NVWSHoistTmemStoreBase<
+      NVWSHoistTmemStore>::NVWSHoistTmemStoreBase;
+
   void runOnOperation() override {
     MLIRContext *context = &getContext();
     mlir::ModuleOp m = getOperation();
@@ -376,7 +395,10 @@ public:
           continue;
 
         SetVector<int> mmaPartition;
-        mmaPartition.insert(1);
+        if (useSemaphores)
+          mmaPartition = getFallbackTmemOwnerPartition(alloc);
+        else
+          mmaPartition.insert(1);
         // A TMEM store remaining in the outer loop must belong to the MMA
         // partition. This is required by aref-tmem-insert for correctly
         // double buffering this accumulator.

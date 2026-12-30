@@ -13,6 +13,7 @@ namespace OpTrait {
 namespace impl {
 LogicalResult verifyEquivalentMemDescType(Type typeA, Type typeB);
 LogicalResult verifyMemDescLayouts(Operation *op);
+LogicalResult verifyMixedRadixSharedAccesses(Operation *op);
 } // namespace impl
 
 // Trait applied to all Triton GPU MLIR ops.  Checks that the layouts of
@@ -33,6 +34,21 @@ class MemDescViewTrait
 };
 
 template <typename ConcreteType>
+class VerifyMixedRadixSharedAccessesTrait
+    : public TraitBase<ConcreteType, VerifyMixedRadixSharedAccessesTrait> {
+public:
+  static LogicalResult verifyTrait(Operation *op) {
+    return impl::verifyMixedRadixSharedAccesses(op);
+  }
+};
+
+// The operation maps shared-memory coordinates through the allocation layout.
+template <typename ConcreteType>
+class MixedRadixSharedAccessTrait
+    : public mlir::OpTrait::TraitBase<ConcreteType,
+                                      MixedRadixSharedAccessTrait> {};
+
+template <typename ConcreteType>
 class LocalLoadTrait
     : public mlir::OpTrait::TraitBase<ConcreteType, LocalLoadTrait> {
   // Optional: Add methods or verification logic here
@@ -50,6 +66,16 @@ class GlobalToLocalCopyTrait
     : public mlir::OpTrait::TraitBase<ConcreteType, GlobalToLocalCopyTrait> {
   // Optional: Add methods or verification logic here
 };
+
+// A per-thread asynchronous copy into shared memory whose completion is
+// tracked by `ttg.async_commit_group` and the backend's async-copy wait,
+// rather than by an mbarrier or a bulk-copy queue. The shared-memory
+// destination is the operation's only shared-memory descriptor operand,
+// apart from copies that also name a completion barrier for another mode.
+template <typename ConcreteType>
+class CommitGroupCopyToLocalTrait
+    : public mlir::OpTrait::TraitBase<ConcreteType,
+                                      CommitGroupCopyToLocalTrait> {};
 
 } // namespace OpTrait
 } // namespace mlir

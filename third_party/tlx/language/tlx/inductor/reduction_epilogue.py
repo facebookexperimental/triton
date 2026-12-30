@@ -853,6 +853,14 @@ def _selected_caller_supports_row_partials(template_node: BaseSchedulerNode) -> 
     return getattr(caller, "_tlx_row_partials", False)
 
 
+def _has_competing_row_partials(buffer: object) -> bool:
+    # Competition is a property of the template's candidates, not of the
+    # caller currently standing in for it during benchmarking.
+    if isinstance(buffer, MultiTemplateBuffer):
+        return any(getattr(choice, "_tlx_row_partials", False) for choice in buffer.choices)
+    return _finalized_template_has_row_partials(buffer)
+
+
 def install() -> None:
     """Install the Inductor hooks used by reduction-aware TLX templates."""
     global _INSTALLED
@@ -957,12 +965,16 @@ def install() -> None:
         render,
     ):
         plan = plan_reduction_epilogue(self.output_node, epilogue_nodes) if epilogue_nodes else None
+        if plan is not None and not _selected_caller_supports_row_partials(template_node):
+            if _has_competing_row_partials(template_node.node):
+                raise RowPartialsUnsupported("selected template does not emit row partials")
+            # No TLX candidate competes for this fusion: decline the plan so
+            # classic codegen runs, as can_fuse_reduction_epilogue declined.
+            plan = None
         self._tlx_reduction_epilogue_plan = plan
         self._tlx_row_partials_emitted = False
         self._tlx_full_row = False
         if plan is not None:
-            if not _selected_caller_supports_row_partials(template_node):
-                raise RowPartialsUnsupported("selected template does not emit row partials")
             self.must_keep_buffers.add(plan.raw_output)
             self.must_keep_buffers.add(plan.final_output)
 

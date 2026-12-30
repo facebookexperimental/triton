@@ -400,7 +400,7 @@ def BufferLoadOp
 def BufferLoadToLocalOp
     : TT_AMDGPU_Op<
           "buffer_load_to_local",
-          [FoldTruePredicate, GlobalToLocalCopyTrait, AttrSizedOperandSegments, BufferOpInterface,
+          [FoldTruePredicate, GlobalToLocalCopyTrait, CommitGroupCopyToLocalTrait, AttrSizedOperandSegments, BufferOpInterface,
            DeclareOpInterfaceMethods<PredicatedOpInterface>,
            MixedRadixLayoutTrait,
            TypesMatchWith<"dest element type matches the element type of ptr", "dest", "ptr", "$_self", "::mlir::triton::amdgpu::elementTypeMatchesBufferBase">,
@@ -445,6 +445,41 @@ def BufferLoadToLocalOp
       oilist(`cachePolicy` `=` $cachePolicy) `into` $dest
       attr-dict `:` qualified(type($ptr)) `[` type($offsets) `]` type($other) `->` type($dest)
     }];
+}
+
+//===----------------------------------------------------------------------===//
+// GlobalReduceOp
+//===----------------------------------------------------------------------===//
+
+def GlobalReduceOp : TT_AMDGPU_Op<"global_reduce", [
+  AtomicOpInterface,
+  SameOperandsShape,
+  SameOperandsEncoding,
+  DeclareOpInterfaceMethods<PredicatedOpInterface>,
+  TypesMatchWith<"ptr type matches value type", "val", "ptr",
+                 "getPointerTypeSameShape($_self)">,
+  TypesMatchWith<"mask type matches value type", "val", "mask",
+                 "getI1SameShape($_self)",
+                 "($_op.getOperands().size() <= 2) || std::equal_to<>()">
+]> {
+  let summary = "Global reduction for TDM emulation";
+  let description = [{
+    Atomically reduces each active value into its global pointer, with release
+    ordering and GPU scope. The global-reduction lowering pass orders the
+    operation against asynchronous TDM accesses and replaces it with atomics.
+  }];
+  let arguments = (ins
+    TT_AtomicRMWAttr:$atomic_rmw_op,
+    Arg<TT_PtrTensor, "Global element pointers", [MemRead<GlobalMemory>, MemWrite<GlobalMemory>]>:$ptr,
+    TT_Tensor:$val,
+    Optional<TT_BoolTensor>:$mask
+  );
+  let assemblyFormat = [{
+    $atomic_rmw_op `,` $ptr `,` $val (`,` $mask^)? attr-dict `:` type(operands)
+  }];
+  let extraClassDeclaration = [{
+    ::mlir::triton::MemSemantic getSem() { return ::mlir::triton::MemSemantic::RELEASE; }
+  }];
 }
 
 //===----------------------------------------------------------------------===//
@@ -1920,6 +1955,19 @@ def TDMPrefetchOp : TT_AMDGPU_Op<"tdm_prefetch", [
 // UpdateTensorDescriptorOp
 //===----------------------------------------------------------------------===//
 
+def ExtractTensorDescriptorFieldsOp : TT_AMDGPU_Op<"extract_tensor_descriptor_fields", [Pure]> {
+  let summary = "Decode scalar fields of a TDM descriptor";
+  let description = [{
+    Returns the global base pointer, rank i32 bounds, rank i64 element strides,
+    and an i32 predicate, in that order. Dimensions use Triton's
+    outermost-to-innermost order.
+  }];
+  let arguments = (ins TT_TensorDescType:$desc);
+  let results = (outs Variadic<AnyType>:$fields);
+  let assemblyFormat = "$desc attr-dict `:` qualified(type($desc)) `->` `(` type($fields) `)`";
+  let hasVerifier = 1;
+}
+
 def UpdateTensorDescriptorOp
     : TT_AMDGPU_Op<"update_tensor_descriptor",
                    [Pure, AttrSizedOperandSegments,
@@ -2169,6 +2217,29 @@ def WorkgroupBarrierWaitOp : TT_AMDGPU_Op<"workgroup_barrier_wait"> {
     Second half of a split workgroup barrier: waits until every thread of
     the workgroup has executed its `amdg.workgroup_barrier_signal`. See
     `amdg.workgroup_barrier_signal` for the pairing convention.
+  }];
+  let assemblyFormat = "attr-dict";
+}
+
+//===----------------------------------------------------------------------===//
+// FenceAsyncSharedOp
+//===----------------------------------------------------------------------===//
+
+def FenceAsyncSharedOp : TT_AMDGPU_Op<"fence_async_shared"> {
+  let summary = "Make this wave's earlier LDS writes visible to async copies";
+  let description = [{
+    On gfx1250, makes the LDS writes that the executing wave issued before
+    this op visible to asynchronous copies that read LDS, such as TDM stores.
+    It does not synchronize waves, so a barrier is still required before the
+    TDM store.
+
+    On other AMD targets, this op has no effect.
+
+    This op is the AMD counterpart of `ttng.fence_async_shared`, but it is
+    narrower. It orders only DS writes before asynchronous reads of LDS, such
+    as TDM stores. It does not order asynchronous writes to LDS, such as TDM
+    loads, with DS accesses, and it has no cluster scope. Membar and fence
+    insertion do not handle it as they handle `ttng.fence_async_shared`.
   }];
   let assemblyFormat = "attr-dict";
 }

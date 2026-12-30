@@ -151,6 +151,27 @@ def test_skipped_operator_remains_visible_alongside_measurements(tmp_path):
     assert page["nights"][0]["ops"]["addmm"] == []
 
 
+def test_machine_groups_runs_by_host_without_publishing_raw_identifiers(tmp_path):
+
+    def summarize(host, uuid):
+        env = {"host": host, "gpu": {"uuid": uuid}, "governed": {"applied": ["NUMA node 0 (192 CPUs)"]}}
+        case = {"op": "mm", "key": "mm/gfx950/x", "input": "((), {})", "direction": "fwd", "dtype": "float16"}
+        (tmp_path / "raw.json").write_text(json.dumps({"env": env, "results": [{"case": case, "status": "ok"}]}))
+        out = tmp_path / "summary.json"
+        dash.summarize(
+            SimpleNamespace(dir=str(tmp_path), platform="mi350", version="3.9.0.dev20261212", sha="a" * 40,
+                            out=str(out), ci="", ci_run=""))
+        text = out.read_text()
+        assert host not in text and (not uuid or uuid not in text)
+        summary = json.loads(text)
+        assert summary["governed"] == env["governed"]["applied"]
+        return summary["machine"]
+
+    first = summarize("runner-east", None)
+    assert first != "unknown" and first == summarize("runner-east", "GPU-private")
+    assert first != summarize("runner-west", None)
+
+
 def test_page_data_retains_original_case_keys_with_shared_input_params():
     keys = [f"moe_routing/gfx950/float32/{shape}" for shape in ["64x256x8", "512x256x8", "16x256x8"]]
     cases = [{
@@ -503,11 +524,74 @@ def test_ci_events_follow_measured_wheels_not_empty_or_repeated_nights(tmp_path,
         assert row["commit"] == after and row["pr"] == 123
 
 
+def test_legacy_night_has_unknown_machine(tmp_path):
+    write_event_night(tmp_path, "mi350", "20261209", "a" * 40, event_case("one"))
+    nights = dash.read_summaries(tmp_path)
+    assert nights["mi350"][0]["machine"] == "unknown"
+    assert dash.branch_data(nights, {})["main"]["MI350"]["runs"][0]["machine"] == "unknown"
+    (tmp_path / "20261209.mi350.json").rename(tmp_path / "20261209.mi350.legacy.0123456789ab.json")
+    assert dash.read_archive(tmp_path)["mi350"][0]["machine"] == "unknown"
+
+
+def test_machine_lines_keep_interleaved_runs_separate(tmp_path):
+    source = tmp_path / "summaries"
+    source.mkdir()
+    for day, machine, value in [(9, None, 90), (10, "aaa", 100), (11, "bbb", 80), (12, "aaa", 101)]:
+        date = f"202612{day:02}"
+        night = bench_night(date, "a" * 40, event_case("one", value), schema=2)
+        if machine:
+            night["machine"] = machine
+        (source / f"{date}.b200.json").write_text(json.dumps(night))
+    site = tmp_path / "site"
+    dash.render(SimpleNamespace(source=str(source), outdir=str(site)))
+    check_chart(
+        tmp_path, site, "#tab=trending&platform=b200&op=mm&dir=fwd&metric=t&group=machine", r'''
+      for (const [i, machine, value] of [[0, 'unknown', 90], [1, 'aaa', 100], [2, 'bbb', 80], [3, 'aaa', 101]]) {
+        const select = document.querySelector('[aria-label="Inspect run"]');
+        select.selectedIndex = i;
+        select.dispatchEvent(new Event('change'));
+        const rows = [...document.querySelectorAll('#plotKeys .krow')];
+        const measured = rows.filter(row => Number(row.querySelector('strong').textContent) > 0);
+        if (rows.length !== 3 || measured.length !== 1 || !measured[0].textContent.includes(machine) ||
+            Number(measured[0].querySelector('strong').textContent) !== value ||
+            !document.querySelector('#listcontext').textContent.includes(machine)) throw Error('wrong line on run ' + i);
+      }
+    ''')
+
+
+@pytest.mark.parametrize("group", ["machine", "dtype"])
+def test_same_branch_comparison_always_uses_the_earlier_run_as_baseline(tmp_path, group):
+    source = tmp_path / "summaries"
+    source.mkdir()
+    for date, machine, value in [("20261210", "bbb", 402), ("20261211", "aaa", 110)]:
+        night = bench_night(date, machine[0] * 40, event_case("one", value), schema=2, machine=machine)
+        (source / f"{date}.b200.json").write_text(json.dumps(night))
+    site = tmp_path / "site"
+    dash.render(SimpleNamespace(source=str(source), outdir=str(site)))
+    check_chart(
+        tmp_path, site, f"#tab=trending&platform=b200&op=mm&dir=fwd&metric=t&group={group}", r'''
+      function click(date, shiftKey) {
+        const canvas = document.querySelector('#plot2');
+        const rect = canvas.getBoundingClientRect();
+        const point = chartTargets.find(t => t.p.r.date === date);
+        canvas.dispatchEvent(new MouseEvent('click', {
+          shiftKey, clientX: rect.left + point.x * rect.width * devicePixelRatio / canvas.width,
+          clientY: rect.top + point.y * rect.height * devicePixelRatio / canvas.height,
+        }));
+      }
+      for (const [first, second] of [['20261210', '20261211'], ['20261211', '20261210']]) {
+        click(first, false);
+        click(second, true);
+        const bar = document.querySelector('.investigationBar');
+        const range = bar.querySelector('a')?.getAttribute('href');
+        if (!range?.endsWith('/compare/' + 'b'.repeat(40) + '...' + 'a'.repeat(40)))
+          throw Error(first + ' first: ' + bar.textContent);
+      }
+    ''')
+
+
 @pytest.mark.parametrize("scenario", ["scopes", "pair", "historical"])
 def test_annotations_drive_the_existing_chart_scope_and_keep_event_evidence(tmp_path, scenario):
-    chrome = os.environ.get("CHROME_BIN") or shutil.which("chromium") or shutil.which("google-chrome")
-    if not chrome:
-        pytest.skip("Chromium is needed to check annotation navigation")
     source = tmp_path / "summaries"
     source.mkdir()
     for platform in ("h100", "mi350"):
@@ -584,6 +668,13 @@ def test_annotations_drive_the_existing_chart_scope_and_keep_event_evidence(tmp_
           check(cases().join(',') === 'mm/sm100/two', 'fix must filter its own input, including historical cases');
           check(q('[aria-label="Inspect run"]').value.endsWith('20261212'), 'fix date lost');
         '''
+    check_chart(tmp_path, site, url, script)
+
+
+def check_chart(tmp_path, site, url, script):
+    chrome = os.environ.get("CHROME_BIN") or shutil.which("chromium") or shutil.which("google-chrome")
+    if not chrome:
+        pytest.skip("Chromium is needed to check the rendered chart")
     page = site / "index.html"
     page.write_text(page.read_text().replace(
         "</body>", "<script>try {\n" + script +

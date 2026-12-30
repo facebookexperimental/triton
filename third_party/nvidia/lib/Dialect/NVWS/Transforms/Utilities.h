@@ -26,6 +26,16 @@ void assignStageCluster(Operation *op,
 
 SmallVector<AsyncOp> castAsyncOpAttrs(ArrayAttr opAttrs);
 
+struct TmemMemberSlice {
+  int32_t offset;
+  int32_t size;
+};
+
+std::optional<TmemMemberSlice> getTmemMemberSlice(gpu::MemDescType source,
+                                                  gpu::MemDescType memberType,
+                                                  int64_t columnOffset,
+                                                  int64_t columnExtent);
+
 } // namespace semaphore
 
 Operation *createAlloc(OpBuilder &builder, Location loc,

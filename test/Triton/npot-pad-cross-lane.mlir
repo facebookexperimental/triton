@@ -150,8 +150,9 @@ tt.func @pow2_axis(%ptr: !tt.ptr<f32>) {
 // A reverse scan needs a pad value; a forward scan does not.
 // CHECK-LABEL: @scans
 tt.func @scans(%ptr: !tt.ptr<i32>) {
+  // CHECK: %[[LOAD:.*]] = tt.load
   // CHECK: %[[PAD:.*]] = arith.constant dense<0> : tensor<128xi32>
-  // CHECK: %[[X:.*]] = arith.select %{{.*}}, %{{.*}}, %[[PAD]]
+  // CHECK: %[[X:.*]] = arith.select %{{.*}}, %[[LOAD]], %[[PAD]]
   // CHECK: "tt.scan"(%[[X]]) <{axis = 0 : i32, reverse = true}>
   // CHECK-NOT: arith.select
   // CHECK: "tt.scan"(%{{.*}}) <{axis = 0 : i32, reverse = false}>
@@ -221,8 +222,9 @@ tt.func @histogram(%ptr: !tt.ptr<i32>) {
 // CHECK-LABEL: @gather
 tt.func @gather(%src: tensor<64xf32>, %ptr: !tt.ptr<i32>) {
   // CHECK: %[[LIVE:.*]] = arith.cmpi slt
+  // CHECK: %[[LOAD:.*]] = tt.load
   // CHECK: %[[ZERO:.*]] = arith.constant dense<0> : tensor<128xi32>
-  // CHECK: %[[IDX:.*]] = arith.select %[[LIVE]], %{{.*}}, %[[ZERO]]
+  // CHECK: %[[IDX:.*]] = arith.select %[[LIVE]], %[[LOAD]], %[[ZERO]]
   // CHECK: tt.gather %{{.*}}[%[[IDX]]] {axis = 0 : i32} : (tensor<64xf32>, tensor<128xi32>) -> tensor<128xf32>
   // expected-remark @+1 {{NPOT tensors pad: their mixed-radix layouts take 1152 registers x lanes x warps, their pow2 layouts 384}}
   %p = tt.splat %ptr : !tt.ptr<i32> -> tensor<96x!tt.ptr<i32>>

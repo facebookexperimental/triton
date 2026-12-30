@@ -10,6 +10,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
   // CHECK-LABEL: chained_dots_async_loads
 
+  // The waits drain all copy groups, so keep the staggered schedule.
+  // CHECK: amdg.cond_barrier
   // CHECK: scf.for
   // CHECK-NEXT: rocdl.s.barrier
   // CHECK-NEXT: rocdl.sched.barrier none
@@ -206,5 +208,58 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       scf.yield %10, %6, %11, %arg19, %arg20, %arg20, %13, %13 : tensor<128x16xf32, #mma>, tensor<128x16xf32, #mma>, tensor<64x16xf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>>, !ttg.memdesc<64x16xf16, #shared, #smem, mutable, 2x64x16>, !ttg.memdesc<64x16xf16, #shared, #smem, mutable, 2x64x16>, !ttg.memdesc<64x16xf16, #shared, #smem, mutable, 2x64x16>, tensor<64x16xf16, #blocked>, tensor<64x16xf16, #blocked>
     } {amdg.two_dot_schedule}
     tt.return %5#0 : tensor<128x16xf32, #mma>
+  }
+}
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [8, 8], warpsPerCTA = [1, 4], order = [0, 1]}>
+#mma = #ttg.amd_mfma<{version = 4, warpsPerCTA = [4, 1], instrShape = [32, 32, 16], isTransposed = true}>
+#shared = #ttg.swizzled_shared<{vec = 2, perPhase = 2, maxPhase = 8, order = [0, 1]}>
+#smem = #ttg.shared_memory
+!slot = !ttg.memdesc<64x16xf16, #shared, #smem, mutable>
+!ring = !ttg.memdesc<2x64x16xf16, #shared, #smem, mutable>
+!rhs = tensor<64x16xf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>>
+!lhs = tensor<128x64xf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 2}>>
+!acc = tensor<128x16xf32, #mma>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  // A wait carried from the previous iteration does not order this refill.
+  // CHECK-LABEL: @reject_chained_dots_carried_wait
+  // CHECK-NOT: amdg.cond_barrier
+  // CHECK: scf.for
+  // CHECK-NOT: rocdl.s.barrier
+  // CHECK: scf.if
+  // CHECK: ttg.local_load {{.*}} token
+  // CHECK-NOT: amdg.cond_barrier
+  // CHECK: tt.return
+  tt.func @reject_chained_dots_carried_wait(%src: tensor<64x16x!tt.ptr<f16>, #blocked>, %lhs: !lhs, %rhs: !rhs, %limit: i32, %read: i1) -> !acc {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %zero = arith.constant dense<0.0> : !acc
+    %ring = ttg.local_alloc : () -> !ring
+    %init_slot = ttg.memdesc_index %ring[%c0] : !ring -> !slot
+    %init_copy = ttg.async_copy_global_to_local %src, %init_slot : tensor<64x16x!tt.ptr<f16>, #blocked> -> !slot
+    %init_commit = ttg.async_commit_group tokens %init_copy
+    %init_wait = ttg.async_wait %init_commit {num = 0 : i32}
+    %out:4 = scf.for %i = %c0 to %limit step %c1 iter_args(%acc = %zero, %tile = %rhs, %slot = %init_slot, %token = %init_wait) -> (!acc, !rhs, !slot, !ttg.async.token) : i32 {
+      %dot0 = tt.dot %lhs, %tile, %acc : !lhs * !rhs -> !acc
+      %wait0 = ttg.async_wait %token {num = 0 : i32}
+      %next_i = arith.addi %i, %c1 : i32
+      %index = arith.andi %next_i, %c1 : i32
+      %next = ttg.memdesc_index %ring[%index] : !ring -> !slot
+      %copy = ttg.async_copy_global_to_local %src, %next : tensor<64x16x!tt.ptr<f16>, #blocked> -> !slot
+      %commit = ttg.async_commit_group tokens %copy
+      %dot1 = tt.dot %lhs, %tile, %dot0 : !lhs * !rhs -> !acc
+      %wait1 = ttg.async_wait %commit {num = 2 : i32}
+      %next_tile = scf.if %read -> !rhs {
+        %loaded = ttg.local_load %slot token %token : !slot -> !rhs
+        scf.yield %loaded : !rhs
+      } else {
+        scf.yield %tile : !rhs
+      }
+      scf.yield %dot1, %next_tile, %next, %wait1 : !acc, !rhs, !slot, !ttg.async.token
+    } {amdg.two_dot_schedule}
+    ttg.local_dealloc %ring : !ring
+    tt.return %out#0 : !acc
   }
 }

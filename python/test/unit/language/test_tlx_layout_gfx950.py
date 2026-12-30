@@ -176,6 +176,46 @@ def test_shared_linear_raw_physical_stage_compiles_on_cdna4():
 
 
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Need gfx950 (CDNA4)")
+def test_pinned_same_rank_reinterpret_of_sliced_buffer_on_cdna4():
+    """A pinned local_reinterpret of a buffer pinned to another layout (int32
+    [8, 4, 16] words read as bf16 [8, 4, 32]) is an independent view: the
+    words' padded layout, required where they are written in row groups, does
+    not reach the bf16 view or its transposed slice. The transposed view reads
+    back the bits of the words."""
+    RP, KP, G = 8, 4, 4
+    words_layout = tlx.padded_shared_layout_encoding.with_identity_for([(KP * 16, 8)], [RP, KP, 16])
+    bf16_layout = tlx.padded_shared_layout_encoding.with_identity_for([(KP * 32, 16)], [RP, KP, 32])
+
+    @triton.jit
+    def kernel(X, Y, RP: tl.constexpr, KP: tl.constexpr, G: tl.constexpr, WORDS: tl.constexpr, BF16: tl.constexpr):
+        W: tl.constexpr = KP * 16
+        words = tlx.local_view(tlx.local_alloc([RP, KP, 16], tl.int32, 1, layout=WORDS), 0)
+        offs = tl.arange(0, G * W)
+        for g in tl.static_range(RP // G):
+            vals = tl.reshape(tl.load(X + g * G * W + offs), [G, KP, 16])
+            tlx.local_store(tlx.local_slice(words, [g * G, 0, 0], [G, KP, 16]), vals)
+        tl.debug_barrier()
+        view = tlx.local_reinterpret(words, tl.bfloat16, [RP, KP, 32], layout=BF16)
+        x = tlx.local_load(tlx.local_slice(tlx.local_trans(view, (1, 0, 2)), [0, 0, 0], [KP, RP, 32]))
+        o = (tl.arange(0, KP)[:, None, None] * (RP * 32) + tl.arange(0, RP)[None, :, None] * 32 +
+             tl.arange(0, 32)[None, None, :])
+        tl.store(Y + o, x)
+
+    x = torch.zeros((RP * KP * 16, ), device=DEVICE, dtype=torch.int32)
+    y = torch.zeros((KP * RP * 32, ), device=DEVICE, dtype=torch.bfloat16)
+    ttgir = kernel.warmup(x, y, RP, KP, G, words_layout, bf16_layout, grid=(1, ), num_warps=8).asm["ttgir"]
+    assert "#ttg.padded_shared<[64:+8] {order = [2, 1, 0], shape = [8, 4, 16]}>" in ttgir
+    assert "#ttg.padded_shared<[128:+16] {order = [2, 1, 0], shape = [8, 4, 32]}>" in ttgir
+    assert "#ttg.padded_shared<[128:+16] {order = [2, 0, 1], shape = [4, 8, 32]}>" in ttgir
+    _assert_no_layout_residue(ttgir)
+
+    x = torch.randint(-2**31, 2**31 - 1, (RP * KP * 16, ), device=DEVICE, dtype=torch.int32)
+    kernel[(1, )](x, y, RP, KP, G, words_layout, bf16_layout, num_warps=8)
+    expected = x.view(torch.int16).view(RP, KP, 32).permute(1, 0, 2)
+    torch.testing.assert_close(y.view(torch.int16).view(KP, RP, 32), expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Need gfx950 (CDNA4)")
 def test_require_layout_pin_modes_on_cdna4():
     """pin=False keeps a soft requirement; pin=True creates a user anchor."""
     layout = tlx.layout(
@@ -200,6 +240,26 @@ def test_require_layout_pin_modes_on_cdna4():
     assert "#tlx.no_verify_layout<#linear>" in soft.asm["ttir"]
     assert "#tlx.user_layout" not in soft.asm["ttir"]
     assert "#tlx.user_layout" in hard.asm["ttir"]
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Need gfx950 (CDNA4)")
+def test_expand_dims_of_pinned_linear_layout():
+    """expand_dims of a value pinned to a plain (non-slice) linear layout."""
+    tile = tlx.layout(shape=((64, 8), (8, )), stride=((8, 512), (1, )))
+    replicated = tlx.layout(shape=((64, 8), (8, )), stride=((0, 0), (1, )))
+
+    @triton.jit
+    def kernel(X, Y, N: tl.constexpr, TILE: tl.constexpr, REPLICATED: tl.constexpr):
+        offsets = tlx.require_layout(tl.arange(0, 8)[:, None] * (N // 8) + tl.arange(0, N // 8)[None, :], TILE)
+        x = tl.load(X + offsets)
+        rows = tlx.require_layout(tl.sum(x * x, axis=1), REPLICATED)
+        tl.store(Y + offsets, x * tlx.release_layout(rows[:, None]))
+
+    x = torch.randn(4096, device=DEVICE, dtype=torch.float32)
+    y = torch.empty_like(x)
+    kernel[(1, )](x, y, 4096, tile, replicated, num_warps=8)
+    xr = x.view(8, 512)
+    torch.testing.assert_close(y.view(8, 512), xr * (xr * xr).sum(1, keepdim=True))
 
 
 @triton.jit

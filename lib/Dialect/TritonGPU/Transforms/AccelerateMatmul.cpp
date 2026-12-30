@@ -97,20 +97,53 @@ static int getMMAVersionSafe(int computeCapability, DotOp op) {
   return 0;
 }
 
-// The other dots of the same rank that share a slice with `dotOp` in its
-// region.
+static bool hasOnlyBScale(DotScaledOp dot) {
+  return !dot.getAScale() && dot.getBScale();
+}
+
+// Same-rank peers in this region. A B-only dot joins through its scale
+// without opening a path through the transposed data or result.
 static SmallVector<Operation *> getChainedDots(DotOpInterface dotOp) {
   auto rank = cast<RankedTensorType>(dotOp.getD().getType()).getRank();
   auto filter = [&dotOp](Operation *op) {
+    auto scaled = dyn_cast<DotScaledOp>(op);
     return op->getParentRegion() == dotOp->getParentRegion() &&
-           !isa<TransOp>(op);
+           !isa<TransOp>(op) && !(scaled && hasOnlyBScale(scaled));
   };
-  SmallVector<Operation *> dots;
-  for (Operation *op : mlir::getSlice(dotOp, {filter}, {filter}))
+  SetVector<Operation *> dots;
+  auto addPeer = [&](Operation *op) {
     if (isa<DotOp, DotScaledOp>(op) && op != dotOp &&
         cast<RankedTensorType>(op->getResult(0).getType()).getRank() == rank)
-      dots.push_back(op);
-  return dots;
+      dots.insert(op);
+  };
+  for (Operation *op : mlir::getSlice(dotOp, {filter}, {filter})) {
+    addPeer(op);
+    // Only the B scale stays connected across the inserted transposes.
+    for (Value value : op->getResults())
+      for (Operation *user : value.getUsers())
+        if (auto scaled = dyn_cast<DotScaledOp>(user);
+            scaled && scaled->getBlock() == dotOp->getBlock() &&
+            hasOnlyBScale(scaled) && scaled.getBScale() == value)
+          addPeer(user);
+  }
+  return to_vector(dots);
+}
+
+static std::optional<SmallVector<unsigned>>
+pickMmaV2Warps(SmallVector<unsigned> preferred, int numWarps,
+               function_ref<bool(ArrayRef<unsigned>)> legal) {
+  if (legal(preferred))
+    return preferred;
+  if (preferred.size() != 2)
+    return std::nullopt;
+  // Preserve the preferred split, then visit equal-distance M splits first.
+  int logWarps = llvm::Log2_32(numWarps);
+  int logM = llvm::Log2_32(preferred[0]);
+  for (int distance = 1; distance <= logWarps; ++distance)
+    for (int m : {logM + distance, logM - distance})
+      if (m >= 0 && m <= logWarps && legal({1u << m, unsigned(numWarps) >> m}))
+        return SmallVector<unsigned>{1u << m, unsigned(numWarps) >> m};
+  return std::nullopt;
 }
 
 SmallVector<unsigned> warpsPerTileV2(DotOpInterface dotOp,
@@ -520,6 +553,122 @@ static LogicalResult checkMMAv5InputPrecision(DotOp dotOp) {
 
 namespace {
 
+Type getMmaV2MixedOperandType(DotOp dot) {
+  auto aTy = dot.getA().getType();
+  if (!hasNpotShape(aTy) && !hasNpotShape(dot.getB().getType()))
+    return {};
+  int64_t k =
+      aTy.getEncoding() ? getShapePerCTA(aTy).back() : aTy.getShape().back();
+  int bits = std::max<int64_t>(std::min(computeOrigBitWidth(dot.getA()),
+                                        computeOrigBitWidth(dot.getB())),
+                               128 / k);
+  return IntegerType::get(dot.getContext(), bits);
+}
+
+std::optional<std::string>
+getMmaV2PlacementReason(DotOpInterface dot, ArrayRef<int64_t> shape,
+                        ArrayRef<unsigned> warps, ArrayRef<unsigned> instrShape,
+                        CGAEncodingAttr cga, int versionMinor, Type minType) {
+  if (auto reason = getWarpPlacementUnsupportedReason(shape, warps, instrShape))
+    return reason;
+  auto *ctx = dot.getContext();
+  auto mma =
+      NvidiaMmaEncodingAttr::get(ctx, 2, versionMinor, warps, cga, instrShape);
+  for (auto [opIdx, operand] :
+       llvm::enumerate(SmallVector<Value, 2>{dot.getA(), dot.getB()})) {
+    if (!hasNpotShape(cast<RankedTensorType>(operand.getType())))
+      continue;
+    auto enc = DotOperandEncodingAttr::get(ctx, opIdx, mma, minType);
+    LinearLayout layout =
+        toLinearLayout(
+            cast<RankedTensorType>(operand.getType()).cloneWithEncoding(enc))
+            .removeZeroBasesAlongDim(StringAttr::get(ctx, "register"));
+    if (!layout.isRadix2() && !nvidia_gpu::getPow2Chunks(layout))
+      return llvm::formatv("NPOT mma.sync operand {0} is not yet supported: "
+                           "its layout has no power-of-two chunks",
+                           opIdx)
+          .str();
+  }
+  return std::nullopt;
+}
+
+static DotOpInterface getMmaV2Producer(DotOp dot, ArrayRef<Operation *> peers) {
+  DotOpInterface producer = dot;
+  for (Operation *peer : peers)
+    if (peer->getBlock() == producer->getBlock() &&
+        producer->isBeforeInBlock(peer))
+      producer = cast<DotOpInterface>(peer);
+  return producer;
+}
+
+static SmallVector<int64_t> getDotShapePerCTA(RankedTensorType type) {
+  return type.getEncoding() ? getShapePerCTA(type) : to_vector(type.getShape());
+}
+
+static std::optional<SmallVector<unsigned>>
+getMmaV2ChainWarps(DotOp dot, int computeCapability, int numWarps) {
+  if (!triton::tools::isNpotAllowed() || dot.getType().getRank() != 2)
+    return std::nullopt;
+  auto peers = getChainedDots(dot);
+  // Only the first rewrite chooses for the chain. Once a peer has issued,
+  // keep the existing picker's inheritance and per-dot legality checks.
+  if (peers.empty() || llvm::any_of(peers, [](Operation *peer) {
+        auto type = cast<RankedTensorType>(peer->getResult(0).getType());
+        return isa_and_nonnull<NvidiaMmaEncodingAttr>(type.getEncoding());
+      }))
+    return std::nullopt;
+  SmallVector<DotOp> chain{dot};
+  for (Operation *peer : peers) {
+    auto plain = dyn_cast<DotOp>(peer);
+    if (!plain || plain->getBlock() != dot->getBlock())
+      continue;
+    auto versions = getMMAVersionsSupported(computeCapability, plain);
+    auto version = llvm::find_if(
+        versions, [&](int v) { return supportMMA(plain, v, numWarps); });
+    if (version != versions.end() && *version == 2)
+      chain.push_back(plain);
+  }
+  if (!llvm::any_of(chain,
+                    [](DotOp d) { return bool(getMmaV2MixedOperandType(d)); }))
+    return std::nullopt;
+
+  DotOp last = dot;
+  for (DotOp member : chain)
+    if (last->isBeforeInBlock(member))
+      last = member;
+  auto shape = getDotShapePerCTA(last.getType());
+  auto preferred = warpsPerTileV2(last, shape, numWarps);
+  auto producer = getMmaV2Producer(dot, peers);
+  auto producerShape =
+      getDotShapePerCTA(cast<RankedTensorType>(producer.getD().getType()));
+  SmallVector<int64_t> paddedShape;
+  for (int64_t extent : producerShape)
+    paddedShape.push_back(llvm::PowerOf2Ceil(extent));
+  bool needsCommon = warpsPerTileV2(producer, producerShape, numWarps) !=
+                     warpsPerTileV2(producer, paddedShape, numWarps);
+  // If the padding policy already agrees, retain per-dot legalization.
+  if (!needsCommon)
+    return std::nullopt;
+
+  return pickMmaV2Warps(preferred, numWarps, [&](ArrayRef<unsigned> candidate) {
+    return llvm::all_of(chain, [&](DotOp member) {
+      Type minType = getMmaV2MixedOperandType(member);
+      if (!minType)
+        return true;
+      auto type = member.getType();
+      auto cga = type.getEncoding()
+                     ? getCGALayout(type.getEncoding())
+                     : CGAEncodingAttr::get1CTALayout(dot.getContext(), 2);
+      auto memberShape = getDotShapePerCTA(type);
+      auto instrShape = mmaVersionToInstrShape(
+          2, memberShape, member.getA().getType().getElementType(), numWarps);
+      return !getMmaV2PlacementReason(member, memberShape, candidate,
+                                      instrShape, cga, /*versionMinor=*/0,
+                                      minType);
+    });
+  });
+}
+
 // Common MMA encoding creation
 struct MMAEncodingResult {
   NvidiaMmaEncodingAttr mmaEnc;
@@ -568,6 +717,21 @@ static MMAEncodingResult createMMAEncodingForDot(DotOpInterface dotOp,
   }
   auto warpsPerTile = getWarpsPerTile(dotOp, retShapePerCTA, versionMajor,
                                       numWarps, instrShape);
+  if (auto dot = dyn_cast<DotOp>(dotOp.getOperation());
+      versionMajor == 2 && dot) {
+    auto chainWarps = getMmaV2ChainWarps(dot, computeCapability, numWarps);
+    if (chainWarps) {
+      warpsPerTile = std::move(*chainWarps);
+    } else if (Type minType = getMmaV2MixedOperandType(dot)) {
+      auto preferred = to_vector(warpsPerTile);
+      warpsPerTile =
+          pickMmaV2Warps(preferred, numWarps, [&](ArrayRef<unsigned> warps) {
+            return !getMmaV2PlacementReason(dot, retShapePerCTA, warps,
+                                            instrShape, cgaLayout, versionMinor,
+                                            minType);
+          }).value_or(std::move(preferred));
+    }
+  }
 
   auto mmaEnc = NvidiaMmaEncodingAttr::get(oldRetType.getContext(),
                                            versionMajor, versionMinor,
@@ -1564,7 +1728,8 @@ std::optional<std::string> getMmaUnsupportedReason(DotOp dot, int numWarps) {
 // Why BlockedToMMA can't issue `dot` exactly on mma.sync, or std::nullopt. Its
 // warps must sit on each dim's power-of-two part, and the ldmatrix lowering
 // must cut each NPOT operand into pow2 chunks.
-std::optional<std::string> getMmaV2UnsupportedReason(DotOp dot, int numWarps) {
+std::optional<std::string> getMmaV2UnsupportedReason(DotOp dot, int numWarps,
+                                                     int computeCapability) {
   // An operand tile is 8 kWidths of K, with BlockedToMMA's kWidth.
   int64_t k = dot.getA().getType().getShape().back();
   int64_t atomK = 8 * std::max(32 / std::min(computeOrigBitWidth(dot.getA()),
@@ -1576,53 +1741,45 @@ std::optional<std::string> getMmaV2UnsupportedReason(DotOp dot, int numWarps) {
                          "{0}, whose power-of-two part {1} is less than k{2}",
                          k, kTwoPart, atomK)
         .str();
+  if (getMmaV2ChainWarps(dot, computeCapability, numWarps))
+    return std::nullopt;
   ArrayRef<int64_t> shape = dot.getType().getShape();
   auto instrShape = mmaVersionToInstrShape(
       2, shape, dot.getA().getType().getElementType(), numWarps);
-  // accelerate-matmul converts a chain's last dot first, from its own shape,
-  // and the other dots copy its warps.
-  DotOpInterface producer = dot;
-  for (Operation *op : getChainedDots(dot))
-    if (op->getBlock() == producer->getBlock() && producer->isBeforeInBlock(op))
-      producer = cast<DotOpInterface>(op);
-  SmallVector<unsigned> warps = warpsPerTileV2(
-      producer, cast<RankedTensorType>(producer.getD().getType()).getShape(),
-      numWarps);
-  // Keep padded's warp placement: warps moved off an NPOT dim leave its odd
-  // part in every warp (all of B per warp, whole-tile epilogue scratch).
+  // The batched picker ignores peers; the rank-two picker can inherit a split.
+  DotOpInterface producer = shape.size() == 2
+                                ? getMmaV2Producer(dot, getChainedDots(dot))
+                                : DotOpInterface(dot);
+  auto producerShape =
+      to_vector(cast<RankedTensorType>(producer.getD().getType()).getShape());
+  if (auto scaled = dyn_cast<DotScaledOp>(producer.getOperation());
+      scaled && hasOnlyBScale(scaled))
+    std::swap(producerShape[0], producerShape[1]);
+  // The slice filter stops at a B-only producer, so use its own preferences
+  // for padding. The encoded split can differ: legalization tries all splits.
+  auto preferred = warpsPerTileV2(producer, producerShape, numWarps);
   SmallVector<int64_t> padShape;
-  for (int64_t s : cast<RankedTensorType>(producer.getD().getType()).getShape())
+  for (int64_t s : producerShape)
     padShape.push_back(llvm::PowerOf2Ceil(s));
   SmallVector<unsigned> padWarps = warpsPerTileV2(producer, padShape, numWarps);
-  if (warps != padWarps)
+  if (preferred != padWarps)
     return llvm::formatv("NPOT dot is not yet supported on mma.sync with warps "
                          "{0}x{1}, where padded places them {2}x{3}",
-                         warps[0], warps.back(), padWarps[0], padWarps.back())
+                         preferred[0], preferred.back(), padWarps[0],
+                         padWarps.back())
         .str();
-  if (auto reason = getWarpPlacementUnsupportedReason(shape, warps, instrShape))
-    return reason;
-  // The operand encodings BlockedToMMA builds.
-  MLIRContext *ctx = dot.getContext();
-  auto mma = NvidiaMmaEncodingAttr::get(
-      ctx, 2, 0, warps, CGAEncodingAttr::get1CTALayout(ctx, shape.size()),
-      instrShape);
-  Type minType =
-      IntegerType::get(ctx, std::min(computeOrigBitWidth(dot.getA()),
-                                     computeOrigBitWidth(dot.getB())));
-  for (auto [opIdx, operand] :
-       llvm::enumerate(dot->getOperands().take_front(2))) {
-    auto enc = DotOperandEncodingAttr::get(ctx, opIdx, mma, minType);
-    LinearLayout layout =
-        toLinearLayout(
-            cast<RankedTensorType>(operand.getType()).cloneWithEncoding(enc))
-            .removeZeroBasesAlongDim(StringAttr::get(ctx, "register"));
-    if (!layout.isRadix2() && !nvidia_gpu::getPow2Chunks(layout))
-      return llvm::formatv("NPOT mma.sync operand {0} is not yet supported: "
-                           "its layout has no power-of-two chunks",
-                           opIdx)
-          .str();
-  }
-  return std::nullopt;
+  auto cga = CGAEncodingAttr::get1CTALayout(dot.getContext(), shape.size());
+  Type minType = getMmaV2MixedOperandType(dot);
+  std::optional<std::string> firstFailure;
+  auto legalWarps = pickMmaV2Warps(
+      std::move(preferred), numWarps, [&](ArrayRef<unsigned> candidate) {
+        auto reason = getMmaV2PlacementReason(dot, shape, candidate, instrShape,
+                                              cga, 0, minType);
+        if (!firstFailure)
+          firstFailure = reason;
+        return !reason;
+      });
+  return legalWarps ? std::nullopt : firstFailure;
 }
 
 // Asks the TCGen5MMAOp verifier's rule about the tiles BlockedToMMAv5 issues,
@@ -1730,7 +1887,7 @@ struct NvidiaNpotTargetLegality : public NpotTargetLegality {
                 .str();
         }
       if (versions == SmallVector<int>{2} && supportMMA(dot, 2))
-        return getMmaV2UnsupportedReason(dot, numWarps);
+        return getMmaV2UnsupportedReason(dot, numWarps, computeCapability);
     }
     auto scaled = dyn_cast<DotScaledOp>(op);
     if (scaled && computeCapability >= 100 && computeCapability < 120)

@@ -45,16 +45,15 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 // -----
 
-// A k-slice of an 80x128 B: only dim 0 is NPOT, so the pow2-view check passes
-// it and the memdesc radix-2 check rejects it (its 64-column panels sit 80 x 64
-// elements apart).
+// A k-slice of an 80x128 B has panels 80 x 64 elements apart, so the view
+// cannot be passed to WGMMA as an ordinary power-of-two layout.
 #mma = #ttg.nvidia_mma<{versionMajor = 3, versionMinor = 0, warpsPerCTA = [4, 1], instrShape = [16, 128, 16]}>
 #a = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 16}>
 #b = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
-  // expected-error @+1 {{NPOT radix-2 access to a view of a buffer with a mixed-radix layout is not yet supported}}
   tt.func @k_slice_of_first_dim_npot_alloc(%a: !ttg.memdesc<64x16xf16, #a, #smem>, %b: !ttg.memdesc<16x128xf16, #b, #smem, 80x128>, %c: tensor<64x128xf32, #mma>) {
+    // expected-error @+1 {{NPOT radix-2 access to a view of a buffer with a mixed-radix layout is not yet supported}}
     %d = ttng.warp_group_dot %a, %b, %c : !ttg.memdesc<64x16xf16, #a, #smem> * !ttg.memdesc<16x128xf16, #b, #smem, 80x128> -> tensor<64x128xf32, #mma>
     tt.return
   }

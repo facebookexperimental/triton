@@ -258,10 +258,26 @@ LogicalResult doConvertDescriptorLoadsToNVWS(triton::FuncOp funcOp) {
                    .getResult();
     }
 
+    bool copyAtStore = false;
     if (Operation *bufferDef = buffer.getDefiningOp();
         bufferDef && bufferDef->getBlock() == load->getBlock() &&
-        load->isBeforeInBlock(bufferDef))
-      bufferDef->moveBefore(load);
+        load->isBeforeInBlock(bufferDef)) {
+      bool defMovable = llvm::all_of(bufferDef->getOperands(), [&](Value v) {
+        Operation *def = v.getDefiningOp();
+        return !def || def->getBlock() != load->getBlock() ||
+               def->isBeforeInBlock(load);
+      });
+      // Its operands come after the load: copy at the store instead.
+      if (defMovable) {
+        bufferDef->moveBefore(load);
+      } else if (soleStore && soleStore->getBlock() == load->getBlock()) {
+        builder.setInsertionPoint(soleStore);
+        copyAtStore = true;
+      } else {
+        return load.emitError(
+            "descriptor load destination is defined after the load");
+      }
+    }
 
     int64_t txCount =
         ttng::getDescriptorLoadBytes(cast<ttg::MemDescType>(buffer.getType()));
@@ -269,6 +285,10 @@ LogicalResult doConvertDescriptorLoadsToNVWS(triton::FuncOp funcOp) {
         load.getLoc(), load.getDesc(), load.getIndices(), txCount, buffer,
         load.getCachePolicyAttr());
     nvwsLoad->setAttrs(load->getAttrs());
+    if (copyAtStore)
+      for (StringRef name : {tt::kLoopStageAttrName, tt::kLoopClusterAttrName})
+        if (Attribute attr = soleStore->getAttr(name))
+          nvwsLoad->setAttr(name, attr);
 
     if (soleStore) {
       soleStore.erase();
@@ -532,14 +552,17 @@ Operation *optimizeTMALoads(OpBuilderWithAsyncTaskIds &builder,
     // barrier, then let the follower wait on it. A cluster barrier is not
     // valid here: only this warp-specialized consumer partition executes the
     // handoff, while cluster barriers require participation from every warp.
-    Operation *relay[] = {
-        builder.createWithAsyncTaskIds<ttng::FenceAsyncSharedOp>(
-            loc, /*bCluster=*/false),
-        builder.createWithAsyncTaskIds<ttng::ArriveBarrierOp>(
-            loc, peerBarrier, /*count=*/1, waitPred),
-        builder.createWithAsyncTaskIds<ttng::WaitBarrierOp>(
-            loc, consBarrier, phase, followerWaitPred, /*deps=*/ValueRange{},
-            consumerWaitConstraints)};
+    // Relay from one partition only: the follower's barrier takes one arrival.
+    builder.setAsynTaskIdsFromArray({getAsyncTaskIds(headConsumer).front()});
+    Operation *fence = builder.createWithAsyncTaskIds<ttng::FenceAsyncSharedOp>(
+        loc, /*bCluster=*/false);
+    Operation *arrive = builder.createWithAsyncTaskIds<ttng::ArriveBarrierOp>(
+        loc, peerBarrier, /*count=*/1, waitPred);
+    builder.setAsyncTaskIdsFromOp(headConsumer);
+    Operation *relay[] = {fence, arrive,
+                          builder.createWithAsyncTaskIds<ttng::WaitBarrierOp>(
+                              loc, consBarrier, phase, followerWaitPred,
+                              /*deps=*/ValueRange{}, consumerWaitConstraints)};
     if (mmaOnlyRelay)
       for (Operation *op : relay)
         op->setAttr(ttng::AttrTwoCTARelayName,
@@ -550,15 +573,11 @@ Operation *optimizeTMALoads(OpBuilderWithAsyncTaskIds &builder,
     builder.createWithAsyncTaskIds<ttng::WaitBarrierOp>(
         loc, consBarrier, phase, waitPred,
         /*deps=*/ValueRange{}, consumerWaitConstraints);
-    if (twoCTA) {
-      builder.createWithAsyncTaskIds<ttng::FenceAsyncSharedOp>(
-          loc, /*bCluster=*/false);
-      builder.createWithAsyncTaskIds<ttng::ArriveBarrierOp>(
-          loc, peerBarrier, /*count=*/1, waitPred);
+    // The head consumer's relay above completes the follower's barrier.
+    if (twoCTA)
       builder.createWithAsyncTaskIds<ttng::WaitBarrierOp>(
           loc, consBarrier, phase, followerWaitPred, /*deps=*/ValueRange{},
           consumerWaitConstraints);
-    }
   }
 
   for (auto tmaLoad : tmaLoads)

@@ -68,6 +68,77 @@ static bool isLoopVariant(Value val, scf::ForOp forOp) {
   return false;
 }
 
+// Follow both inputs of carried slots to prove the backing allocation is
+// unchanged even when the pipeliner rotates the slot index.
+static Value getStageBuffer(Value memdesc) {
+  SmallVector<Value> pending{memdesc};
+  llvm::DenseSet<Value> visited;
+  Value root;
+  while (!pending.empty()) {
+    Value value = getMemDescRoot(pending.pop_back_val());
+    if (!visited.insert(value).second)
+      continue;
+    if (value.getDefiningOp<ttg::LocalAllocOp>()) {
+      if (root && root != value)
+        return {};
+      root = value;
+      continue;
+    }
+    auto arg = dyn_cast<BlockArgument>(value);
+    auto loop = arg ? dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp())
+                    : scf::ForOp();
+    OpOperand *init = loop ? loop.getTiedLoopInit(arg) : nullptr;
+    if (!init)
+      return {};
+    pending.push_back(init->get());
+    pending.push_back(loop.getTiedLoopYieldedValue(arg)->get());
+  }
+  return root;
+}
+
+static bool hasStageBufferWAR(scf::ForOp forOp) {
+  Block *body = forOp.getBody();
+  llvm::DenseMap<Value, Operation *> lastRefill;
+  bool unknownRefill = false;
+  for (Operation &op : body->without_terminator()) {
+    // Do not assume ordering between accesses nested in the same body op.
+    op.walk([&](ttg::AsyncCopyGlobalToLocalOp copy) {
+      if (Value buffer = getStageBuffer(copy.getResult()))
+        lastRefill[buffer] = &op;
+      else
+        unknownRefill = true;
+    });
+    auto result = op.walk([&](Operation *reader) {
+      if ((lastRefill.empty() && !unknownRefill) ||
+          !reader->hasTrait<OpTrait::LocalLoadTrait>())
+        return WalkResult::advance();
+      Value buffer = getStageBuffer(reader->getOperand(0));
+      if (!buffer || unknownRefill)
+        return WalkResult::interrupt();
+      Operation *refill = lastRefill.lookup(buffer);
+      if (!refill)
+        return WalkResult::advance();
+
+      Value token = llvm::TypeSwitch<Operation *, Value>(reader)
+                        .Case<ttg::LocalLoadOp, ttg::LocalGatherOp,
+                              tt::amdgpu::LocalLoadPackedTransposedOp>(
+                            [](auto load) { return load.getToken(); })
+                        .Default([](Operation *) { return Value(); });
+      auto wait =
+          token ? token.getDefiningOp<ttg::AsyncWaitOp>() : ttg::AsyncWaitOp();
+      Operation *waitInBody =
+          wait ? body->findAncestorOpInBlock(*wait) : nullptr;
+      if (waitInBody && wait.getNum() == 0 &&
+          refill->isBeforeInBlock(waitInBody))
+        return WalkResult::advance();
+      return WalkResult::interrupt();
+    });
+    if (result.wasInterrupted())
+      return true;
+  }
+  return false;
+}
+
 // This pass transforms a for-loop calculating a GEMM. Main purpose of the
 // transform is improve the efficiency of the GPU dot instruction (mfma)
 // by interleaving the execution of two warps on each SIMD. Especially it groups
@@ -1104,6 +1175,11 @@ void Pingponger::getDotPingponged() {
   if (numOfDotLikeOps == 2) {
     if (numStages != 4 || !hasTwoDotSchedule)
       return;
+
+    if (hasStageBufferWAR(forOp)) {
+      LDBG("ChainedDot pingpong would overwrite a live stage buffer");
+      return;
+    }
 
     if (transformChainedDotSchedule(builder, loc).failed()) {
       LDBG("Encountered failure when trying the ChainedDot ping pong "

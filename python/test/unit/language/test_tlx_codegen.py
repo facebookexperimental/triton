@@ -25,6 +25,7 @@ from types import SimpleNamespace
 import torch
 from triton.compiler.compiler import ASTSource, compile as triton_compile
 from triton.compiler.errors import CompilationError
+from triton.runtime.errors import OutOfResources
 from triton.backends.amd import compiler as amd_compiler
 from triton.tlx.ops.kernels.flash_attn import gfx950 as _amd_fa_cluster_module
 from triton.tlx.ops.kernels.mm_mxfp import gfx950 as _amd_mm_mxfp
@@ -772,6 +773,216 @@ def compile_for_target(fn, signature, constexprs, target, attrs=None):
 def compile_for_gfx950(fn, signature, constexprs, attrs=None):
     """Compile a TLX kernel for gfx950 and return the compiled object."""
     return compile_for_target(fn, signature, constexprs, GFX950, attrs=attrs)
+
+
+@triton.jit
+def _pinned_layout_add(a, b):
+    return a + b
+
+
+@triton.jit
+def _pinned_layout_producer_kernel(x_ptr, w_ptr, out_ptr, y_ptr, CASE: tl.constexpr):
+    # 128 threads, one element per thread. The 128x2 layout puts the joined
+    # minor dimension in registers, which is the legal join spelling.
+    flat128: tl.constexpr = tlx.layout(shape=((32, 4), (1, )), stride=((1, 32), (128, )))
+    join_layout: tl.constexpr = tlx.layout(shape=((32, 4), (2, )), stride=((2, 64), (1, )))
+    if CASE == "expand_reduce" or CASE == "direct_reduce":
+        values = tl.load(x_ptr + tl.reshape(tl.arange(0, 4096), [128, 32]))
+        reduced = tl.reduce(values, axis=1, combine_fn=_pinned_layout_add)
+        if CASE == "expand_reduce":
+            w = tlx.require_layout(tl.reshape(tl.load(w_ptr + tl.arange(0, 128)), [128, 1]), flat128)
+            tl.store(out_ptr + tl.reshape(tl.arange(0, 128), [128, 1]), w + reduced[:, None])
+        else:
+            w = tlx.require_layout(tl.load(w_ptr + tl.arange(0, 128)), flat128)
+            tl.store(out_ptr + tl.arange(0, 128), w + reduced)
+    elif CASE == "expand_split" or CASE == "direct_split":
+        a, b = tl.split(tl.load(x_ptr + tl.reshape(tl.arange(0, 256), [128, 2])))
+        tl.store(y_ptr + tl.arange(0, 128), b)
+        if CASE == "expand_split":
+            w = tlx.require_layout(tl.reshape(tl.load(w_ptr + tl.arange(0, 128)), [128, 1]), flat128)
+            tl.store(out_ptr + tl.reshape(tl.arange(0, 128), [128, 1]), w + a[:, None])
+        else:
+            w = tlx.require_layout(tl.load(w_ptr + tl.arange(0, 128)), flat128)
+            tl.store(out_ptr + tl.arange(0, 128), w + a)
+    elif CASE == "expand_join" or CASE == "direct_join":
+        joined = tl.join(tl.arange(0, 128), tl.arange(0, 128) + 128)
+        if CASE == "expand_join":
+            w = tlx.require_layout(tl.reshape(tl.load(w_ptr + tl.arange(0, 256)), [128, 1, 2]), join_layout)
+            tl.store(out_ptr + tl.reshape(tl.arange(0, 256), [128, 1, 2]), w + tl.expand_dims(joined, 1))
+        else:
+            w = tlx.require_layout(tl.reshape(tl.load(w_ptr + tl.arange(0, 256)), [128, 2]), join_layout)
+            tl.store(out_ptr + tl.reshape(tl.arange(0, 256), [128, 2]), w + joined)
+    else:  # trans_reduce
+        values = tl.load(x_ptr + tl.reshape(tl.arange(0, 4096), [64, 2, 32]))
+        reduced = tl.reduce(values, axis=2, combine_fn=_pinned_layout_add)
+        w = tlx.require_layout(tl.reshape(tl.load(w_ptr + tl.arange(0, 128)), [2, 64]), flat128)
+        tl.store(out_ptr + tl.reshape(tl.arange(0, 128), [2, 64]), w + tl.trans(reduced))
+
+
+@triton.jit
+def _pinned_layout_shared_load_kernel(x_ptr, w_ptr, out_ptr, y_ptr, CASE: tl.constexpr):
+    layout_a: tl.constexpr = tlx.layout(shape=((32, 4), (4, )), stride=((1, 32), (128, )))
+    layout_b: tl.constexpr = tlx.layout(shape=((32, 4), (4, )), stride=((4, 128), (1, )))
+    r = tl.load(x_ptr + tl.arange(0, 512))
+    wa = tlx.require_layout(tl.reshape(tl.load(w_ptr + tl.arange(0, 512)), [512, 1]), layout_a)
+    tl.store(out_ptr + tl.reshape(tl.arange(0, 512), [512, 1]), wa + r[:, None])
+    if CASE == "axes":
+        wb = tlx.require_layout(tl.reshape(tl.load(w_ptr + 512 + tl.arange(0, 512)), [1, 512]), layout_a)
+        tl.store(y_ptr + tl.reshape(tl.arange(0, 512), [1, 512]), wb + r[None, :])
+    else:  # pins
+        wb = tlx.require_layout(tl.reshape(tl.load(w_ptr + 512 + tl.arange(0, 512)), [512, 1]), layout_b)
+        tl.store(y_ptr + tl.reshape(tl.arange(0, 512), [512, 1]), wb + r[:, None])
+
+
+@triton.jit
+def _pinned_local_load_expanded_arange_kernel(x_ptr, out_ptr, N: tl.constexpr, AXIS: tl.constexpr):
+    pinned: tl.constexpr = tlx.layout(shape=((32, 4), (N // 128, )), stride=((1, 32), (128, )))
+    if AXIS == 1:
+        buf = tlx.local_alloc((N, 1), tl.int32, 1)
+        tlx.local_store(tlx.local_view(buf, 0), tl.load(x_ptr + tl.arange(0, N)[:, None]))
+        w = tlx.local_load(tlx.local_view(buf, 0), layout=pinned)
+        rows = tl.arange(0, N)[:, None]
+        tl.store(out_ptr + rows, w + rows)
+    else:
+        buf = tlx.local_alloc((1, N), tl.int32, 1)
+        tlx.local_store(tlx.local_view(buf, 0), tl.load(x_ptr + tl.arange(0, N)[None, :]))
+        w = tlx.local_load(tlx.local_view(buf, 0), layout=pinned)
+        cols = tl.arange(0, N)[None, :]
+        tl.store(out_ptr + cols, w + cols)
+
+
+def _compile_pinned_layout_sm80(fn, constexprs):
+    signature = {"x_ptr": "*i32", "w_ptr": "*i32", "out_ptr": "*i32", "y_ptr": "*i32"}
+    src = ASTSource(fn=fn, signature=signature, constexprs=constexprs)
+    return triton_compile(src, target=SM80, options={"num_warps": 4})
+
+
+def _ir_lines(ir_text, needle):
+    return [line.strip() for line in ir_text.splitlines() if needle in line and "=" in line]
+
+
+def _ir_result(line):
+    return line.split("=", 1)[0].strip().split(",", 1)[0].strip()
+
+
+def _ir_operand(line, op):
+    match = re.search(rf"{re.escape(op)} (%[\w]+)", line)
+    assert match, line
+    return match.group(1)
+
+
+@pytest.mark.parametrize(
+    "case,producer",
+    [
+        ("expand_reduce", "tt.reduce"),
+        ("expand_split", "tt.split"),
+        ("expand_join", "tt.join"),
+        ("direct_reduce", "tt.reduce"),
+        ("direct_split", "tt.split"),
+        ("direct_join", "tt.join"),
+        ("trans_reduce", "tt.reduce"),
+    ],
+)
+def test_pinned_layout_bridges_inferred_producer_sm80(case, producer):
+    """A pin meeting a reduce, split or join must not stamp that producer.
+
+    Their result types are inferred from unencoded operands or coupled to a
+    sibling result, so fixup bridges the pinned use with require_layout.
+    """
+    compiled = _compile_pinned_layout_sm80(_pinned_layout_producer_kernel, {"CASE": case})
+    ttir = compiled.asm["ttir"]
+    producer_line = _ir_lines(ttir, producer)[0]
+    bridges = [
+        line for line in _ir_lines(ttir, "tlx.require_layout")
+        if _ir_operand(line, "tlx.require_layout") == _ir_result(producer_line)
+    ]
+    assert len(bridges) == 1, ttir
+    if case.startswith("expand_"):
+        # The bridge carries the slice expand_dims needs, rather than the
+        # producer being retyped to it.
+        assert "#ttg.slice<{dim = 1" in bridges[0], bridges[0]
+    assert "ptx" in compiled.asm
+
+
+@pytest.mark.parametrize("case", ["axes", "pins"])
+def test_pinned_layout_shared_load_sm80(case):
+    """One unpinned load can feed expand_dims uses pinned differently."""
+    compiled = _compile_pinned_layout_sm80(_pinned_layout_shared_load_kernel, {"CASE": case})
+    ttir = compiled.asm["ttir"]
+    expands = _ir_lines(ttir, "tt.expand_dims")
+    assert len(expands) == 2, ttir
+    # One use keeps the load as stamped; the use that wants another axis or
+    # pin bridges the same load to its own slice. The load was never pinned,
+    # so neither use may report conflicting user pins.
+    loads = {_ir_result(line) for line in _ir_lines(ttir, "tt.load")}
+    operands = [_ir_operand(line, "tt.expand_dims") for line in expands]
+    assert sum(operand in loads for operand in operands) == 1, ttir
+    bridges = [line for line in _ir_lines(ttir, "tlx.require_layout") if _ir_result(line) in operands]
+    assert len(bridges) == 1 and _ir_operand(bridges[0], "tlx.require_layout") in loads, ttir
+    assert "#ttg.slice" in bridges[0], bridges[0]
+    assert "ptx" in compiled.asm
+
+
+@triton.jit
+def _pinned_layout_conflicting_pins_kernel(x_ptr, w_ptr, out_ptr, y_ptr):
+    layout_a: tl.constexpr = tlx.layout(shape=((32, 4), (4, )), stride=((1, 32), (128, )))
+    layout_b: tl.constexpr = tlx.layout(shape=((32, 4), (4, )), stride=((4, 128), (1, )))
+    a = tlx.require_layout(tl.load(x_ptr + tl.arange(0, 512)), layout_a)
+    b = tlx.require_layout(tl.load(w_ptr + tl.arange(0, 512)), layout_b)
+    tl.store(out_ptr + tl.arange(0, 512), a + b)
+
+
+@triton.jit
+def _pinned_layout_shared_direct_kernel(x_ptr, w_ptr, out_ptr, y_ptr):
+    layout_a: tl.constexpr = tlx.layout(shape=((32, 4), (4, )), stride=((1, 32), (128, )))
+    layout_b: tl.constexpr = tlx.layout(shape=((32, 4), (4, )), stride=((4, 128), (1, )))
+    r = tl.load(x_ptr + tl.arange(0, 512)) + 1
+    a = tlx.require_layout(tl.load(w_ptr + tl.arange(0, 512)), layout_a)
+    b = tlx.require_layout(tl.load(w_ptr + 512 + tl.arange(0, 512)), layout_b)
+    tl.store(out_ptr + tl.arange(0, 512), a + r)
+    tl.store(y_ptr + tl.arange(0, 512), b + r)
+
+
+def test_pinned_layout_shared_direct_use_sm80():
+    """A shared unpinned value meeting two pins directly bridges one use."""
+    compiled = _compile_pinned_layout_sm80(_pinned_layout_shared_direct_kernel, {})
+    assert "tlx.require_layout" in compiled.asm["ttir"]
+    assert "ptx" in compiled.asm
+
+
+def test_pinned_layout_conflicting_user_pins_still_error_sm80():
+    """Only stamps fixup made are provisional; two real pins still conflict."""
+    with pytest.raises((RuntimeError, CompilationError), match="conflicting user-pinned layouts"):
+        _compile_pinned_layout_sm80(_pinned_layout_conflicting_pins_kernel, {})
+
+
+@pytest.mark.parametrize("n,axis", [(512, 1), (512, 0), (128, 1)])
+def test_pinned_local_load_expanded_arange_slice_sm80(n, axis):
+    """The motivating arange takes the pin's slice directly, with no bridge."""
+    src = ASTSource(
+        fn=_pinned_local_load_expanded_arange_kernel,
+        signature={"x_ptr": "*i32", "out_ptr": "*i32"},
+        constexprs={"N": n, "AXIS": axis},
+    )
+    compiled = triton_compile(src, target=SM80, options={"num_warps": 4})
+    # In TTIR the arange itself carries the pin's slice and feeds expand_dims
+    # directly. In TTGIR it still feeds the pinned add directly, so the only
+    # convert_layout in the kernel is the downstream store's, not a bridge
+    # this fixup introduced for the arange.
+    for ir_text, bridge_op in ((compiled.asm["ttir"], "tlx.require_layout"), (compiled.asm["ttgir"],
+                                                                              "ttg.convert_layout")):
+        ranges = [line for line in _ir_lines(ir_text, "tt.make_range") if "#ttg.slice" in line and "#linear" in line]
+        assert len(ranges) == 1 and f"dim = {axis}" in ranges[0], ir_text
+        range_result = _ir_result(ranges[0])
+        expands = [
+            line for line in _ir_lines(ir_text, "tt.expand_dims") if _ir_operand(line, "tt.expand_dims") == range_result
+        ]
+        assert len(expands) == 1, ir_text
+        expanded = _ir_result(expands[0])
+        assert any(expanded in line for line in _ir_lines(ir_text, "arith.addi")), ir_text
+        assert not [
+            line for line in _ir_lines(ir_text, bridge_op) if _ir_operand(line, bridge_op) in (range_result, expanded)
+        ], ir_text
 
 
 @triton.jit
@@ -3409,6 +3620,21 @@ def test_amd_regalloc_codegen_options_are_cache_keyed():
         "greedy-regclass-priority-trumps-globalness",
         "amdgpu-disable-unclustered-high-rp-reschedule",
     ]
+
+
+def test_amd_combine_ds_read_b64_is_cache_keyed_and_validated():
+    baseline = amd_compiler.HIPOptions(arch="gfx950")
+    split = amd_compiler.HIPOptions(arch="gfx950", combine_ds_read_b64=False)
+    combined = amd_compiler.HIPOptions(arch="gfx950", combine_ds_read_b64=True)
+
+    # Unset keeps the LLVM default and passes no flag at all.
+    assert baseline.combine_ds_read_b64 is None
+    assert amd_compiler._get_codegen_flags(baseline) == []
+    assert amd_compiler._get_codegen_flags(split) == ["amdgpu-combine-ds-read-b64=false"]
+    assert amd_compiler._get_codegen_flags(combined) == ["amdgpu-combine-ds-read-b64=true"]
+    assert len({baseline.hash(), split.hash(), combined.hash()}) == 3
+    with pytest.raises(ValueError, match="combine_ds_read_b64 must be a bool or None"):
+        amd_compiler.HIPOptions(arch="gfx950", combine_ds_read_b64=0)
 
 
 def test_amd_sched_group_barrier_options_are_cache_keyed_and_validated():
@@ -7157,6 +7383,48 @@ def test_amd_split_workgroup_barrier_requires_gfx1250(compile_fn):
         )
 
 
+@triton.jit
+def _fence_async_shared_kernel(X, Y, BLOCK: tl.constexpr, SCOPE: tl.constexpr):
+    offsets = tl.arange(0, BLOCK)
+    buf = tlx.local_alloc((BLOCK, ), tl.float32, 1)
+    tlx.local_store(buf[0], tl.load(X + offsets))
+    tlx.fence(SCOPE)
+    tlx.workgroup_barrier()
+    tl.store(Y + offsets, tlx.local_load(buf[0]))
+
+
+def _compile_fence_async_shared(target, scope="async_shared"):
+    return compile_for_target(
+        _fence_async_shared_kernel,
+        signature={"X": "*fp32", "Y": "*fp32", "BLOCK": "constexpr", "SCOPE": "constexpr"},
+        constexprs={"BLOCK": 256, "SCOPE": scope},
+        target=target,
+    )
+
+
+@pytest.mark.parametrize("target", [GFX1250, GFX950], ids=["gfx1250", "gfx950"])
+def test_fence_async_shared_amd(target):
+    """On gfx1250 the fence ORs into a scratch area past the 1 KiB buffer; elsewhere it lowers to nothing."""
+    compiled = _compile_fence_async_shared(target)
+    assert len(re.findall(r"amdg\.fence_async_shared\b", compiled.asm["ttgir"])) == 1
+    gfx1250 = target is GFX1250
+    asm = compiled.asm["amdgcn"]
+    assert asm.count("ds_or_b32") == (1 if gfx1250 else 0)
+    assert compiled.metadata.shared == 1024 + (4 * 32 if gfx1250 else 0)
+    if gfx1250:
+        # The wave drains its LDS store before it reaches the barrier.
+        fence = asm.index("ds_or_b32")
+        assert asm.index("ds_store") < fence < asm.index("s_wait_dscnt", fence) < asm.index("s_barrier_signal -1")
+        # The out-of-resource report lists the scratch reservation.
+        error = OutOfResources(compiled.metadata.shared, 0, "shared memory", compiled.metadata.shared_memory_breakdown)
+        assert "reservation [fence_async_shared]: 128 bytes at offset 1024" in str(error)
+
+
+def test_fence_async_shared_cluster_amd_rejected():
+    with pytest.raises(CompilationError, match="fence scope 'async_shared_cluster' is not supported on AMD targets"):
+        _compile_fence_async_shared(GFX1250, "async_shared_cluster")
+
+
 def test_async_amd_desc_store_compiles_gfx1250(device):
     """async_amd_descriptor_store produces TDM store ops in TTGIR."""
     compiled = compile_for_gfx1250(
@@ -9052,15 +9320,15 @@ def test_attention_backward_occ1_assembly(shape, q_splits, packed_dq):
     assert int(re.search(r"\.vgpr_count:\s*(\d+)", assembly)[1]) <= 1024
     # TODO(T298388915): restore spill-free codegen for the admitted sizes below.
     expected_private = {
-        ((1, 8, 2, 512), 3, False): 16,
+        ((1, 8, 2, 512), 3, False): 12,
         ((1, 8, 2, 4096), 1, False): 12,
         ((1, 8, 2, 8192), 1, False): 12,
-        ((1, 4, 4, 512), 2, False): 16,
-        ((1, 4, 4, 512), 3, False): 16,
-        ((1, 4, 4, 512), 4, False): 16,
-        ((1, 64, 8, 512), 2, False): 16,
-        ((1, 64, 8, 512), 3, False): 16,
-        ((1, 64, 8, 512), 4, False): 16,
+        ((1, 4, 4, 512), 2, False): 12,
+        ((1, 4, 4, 512), 3, False): 12,
+        ((1, 4, 4, 512), 4, False): 12,
+        ((1, 64, 8, 512), 2, False): 12,
+        ((1, 64, 8, 512), 3, False): 12,
+        ((1, 64, 8, 512), 4, False): 12,
     }.get((shape, q_splits, packed_dq), 0)
     assert int(re.search(r"\.private_segment_fixed_size:\s*(\d+)", assembly)[1]) == expected_private
     assert kernel.metadata.shared == (215536 if config.occ1_pad_k else 211456)
@@ -9399,3 +9667,34 @@ def test_attention_backward_causal_split_selection(shape, splits, packed_dq):
 
     config = select_config(shape[-1], *shape[:3], num_cus=192, packed_dq=packed_dq, causal=True)
     assert config == _attention_backward_causal_config(packed_dq, splits)
+
+
+@triton.jit
+def _amd_hip_utils_kernel(Time, Id):
+    offsets = tl.arange(0, 64)
+    start = tl.extra.hip.memrealtime()
+    tl.store(Time + offsets, start)
+    tl.store(Time + 64 + offsets, tl.extra.hip.memrealtime())
+    tl.store(Id + offsets, tl.extra.hip.smid())
+
+
+@pytest.mark.parametrize("target,time_intrinsic,time_insn,hwreg", [
+    (GFX942, "llvm.amdgcn.s.memrealtime", "s_memrealtime", 4 | (8 << 6) | (7 << 11)),
+    (GFX950, "llvm.amdgcn.s.memrealtime", "s_memrealtime", 4 | (8 << 6) | (7 << 11)),
+    (GPUTarget("hip", "gfx1100", 32), "llvm.amdgcn.s.sendmsg.rtn.i64", "s_sendmsg_rtn_b64", 23 | (10 << 6) | (3 << 11)),
+    (GPUTarget("hip", "gfx1200", 32), "llvm.amdgcn.s.sendmsg.rtn.i64", "s_sendmsg_rtn_b64", 23 | (10 << 6) | (3 << 11)),
+    (GFX1250, "llvm.amdgcn.s.sendmsg.rtn.i64", "s_sendmsg_rtn_b64", 23 | (10 << 6) | (3 << 11)),
+])
+def test_amd_hip_utils_use_intrinsics(target, time_intrinsic, time_insn, hwreg):
+    compiled = compile_for_target(_amd_hip_utils_kernel, signature={"Time": "*i64", "Id": "*i32"}, constexprs={},
+                                  target=target)
+    llir = compiled.asm["llir"]
+    # Both impure timer reads survive; neither helper uses inline assembly.
+    assert sum(f"call i64 @{time_intrinsic}(" in line for line in llir.splitlines()) == 2
+    assert f"@llvm.amdgcn.s.getreg(i32 {hwreg})" in llir
+    assert "asm " not in llir
+    amdgcn = compiled.asm["amdgcn"]
+    assert amdgcn.count(time_insn) == 2
+    assert "s_getreg_b32" in amdgcn
+    # LLVM inserts the counter wait the old inline asm spelled out.
+    assert "s_waitcnt" in amdgcn or "s_wait_kmcnt" in amdgcn

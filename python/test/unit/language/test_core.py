@@ -246,6 +246,7 @@ def _test_binary(
     filter_y=None,
     test_broadcast=True,
     test_scalar=True,
+    check_exact=False,
 ):
     check_type_supported(dtype_x, device)  # early return if dtype_x is not supported
     check_type_supported(dtype_y, device)
@@ -326,7 +327,10 @@ def _test_binary(
         kernel_fn[(1, )](z_tri, x_tri, y_tri, SIZE=SIZE, num_warps=4, num_ctas=num_ctas)
         if not is_compile_warmup():
             err_msg = f"{expr}, {kernel_fn.__name__}"
-            np.testing.assert_allclose(z_ref, to_numpy(z_tri), err_msg=err_msg, atol=7e-3, rtol=0.01)
+            if check_exact:
+                np.testing.assert_array_equal(z_ref, to_numpy(z_tri), err_msg=err_msg)
+            else:
+                np.testing.assert_allclose(z_ref, to_numpy(z_tri), err_msg=err_msg, atol=7e-3, rtol=0.01)
 
     def get_scalar(x, dtype, low, high, filter):
         # If dtype is int, don't choose a huge number for the scalar
@@ -1341,6 +1345,118 @@ def test_math_fma_op(dtype, device):
     kernel[(1, )](z_tri, x_tri, y_tri, w_tri, SIZE=SIZE, num_warps=4)
 
     np.testing.assert_equal(fma_ref(x, y, w), to_numpy(z_tri))
+
+
+def _fma_directed_ref(x, y, w, dtype, rounding_mode):
+    # Rational arithmetic keeps the product exact, so each result is rounded
+    # once, in the requested direction, as an fma requires.
+    np_dtype = getattr(np, dtype)
+    finfo = np.finfo(np_dtype)
+    out = []
+    for a, b, c in zip(x, y, w):
+        exact = Fraction(float(a)) * Fraction(float(b)) + Fraction(float(c))
+        if exact == 0 or not np.isfinite(float(exact)):
+            out.append(np_dtype(float(exact)))
+            continue
+        cand = np_dtype(float(exact))
+        if np.isinf(cand):
+            cand = np_dtype(finfo.max if exact > 0 else -finfo.max)
+        while Fraction(float(cand)) > exact:
+            cand = np.nextafter(cand, np_dtype(-np.inf))
+        while Fraction(float(np.nextafter(cand, np_dtype(np.inf)))) <= exact:
+            cand = np.nextafter(cand, np_dtype(np.inf))
+        floor_val = cand
+        ceil_val = floor_val if Fraction(float(floor_val)) == exact else np.nextafter(floor_val, np_dtype(np.inf))
+        if rounding_mode == "rd":
+            out.append(floor_val)
+        elif rounding_mode == "ru":
+            out.append(ceil_val)
+        elif rounding_mode == "rz":
+            out.append(floor_val if exact >= 0 else ceil_val)
+        else:
+            assert rounding_mode == "rn"
+            if Fraction(float(ceil_val)) - exact < exact - Fraction(float(floor_val)):
+                out.append(ceil_val)
+            elif Fraction(float(ceil_val)) - exact > exact - Fraction(float(floor_val)):
+                out.append(floor_val)
+            else:
+                bits = np.array([floor_val], dtype=dtype).view(f"int{finfo.bits}")[0]
+                out.append(floor_val if bits & 1 == 0 else ceil_val)
+    return np.array(out, dtype=dtype)
+
+
+@pytest.mark.interpreter
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("rounding_mode", ["rn", "rz", "rd", "ru"])
+def test_math_fma_rounding_mode(dtype, rounding_mode, device):
+    check_type_supported(dtype, device)
+    SIZE = 128
+
+    @triton.jit
+    def kernel(Z, X, Y, W, SIZE: tl.constexpr, ROUNDING: tl.constexpr):
+        off = tl.arange(0, SIZE)
+        x = tl.load(X + off)
+        y = tl.load(Y + off)
+        w = tl.load(W + off)
+        z = tl.math.fma(x, y, w, rounding_mode=ROUNDING)
+        tl.store(Z + off, z)
+
+    rs = RandomState(17)
+    x = numpy_random((SIZE, ), dtype_str=dtype, rs=rs)
+    y = numpy_random((SIZE, ), dtype_str=dtype, rs=rs)
+    w = numpy_random((SIZE, ), dtype_str=dtype, rs=rs)
+    # Exact halfway cases distinguish all four rounding directions.
+    half_ulp = 2**-24 if dtype == "float32" else 2**-53
+    x[-4:] = [1.0, 1.0, -1.0, -1.0]
+    y[-4:] = [1.0, 1.0, 1.0, 1.0]
+    w[-4:] = [half_ulp, -half_ulp, -half_ulp, half_ulp]
+
+    x_tri = to_triton(x, device=device, dst_type=dtype)
+    y_tri = to_triton(y, device=device, dst_type=dtype)
+    w_tri = to_triton(w, device=device, dst_type=dtype)
+    z_tri = to_triton(np.zeros_like(x), device=device, dst_type=dtype)
+    compiled = kernel[(1, )](z_tri, x_tri, y_tri, w_tri, SIZE=SIZE, ROUNDING=rounding_mode, num_warps=4)
+
+    np.testing.assert_equal(_fma_directed_ref(x, y, w, dtype, rounding_mode), to_numpy(z_tri))
+    if not is_interpreter() and rounding_mode != "rn":
+        ptx_mode = {"rz": "rz", "rd": "rm", "ru": "rp"}[rounding_mode]
+        if is_cuda():
+            suffix = "f32" if dtype == "float32" else "f64"
+            assert f"fma.{ptx_mode}.{suffix}" in compiled.asm["ptx"]
+        if is_hip():
+            assert "constrained.fma" in compiled.asm["llir"]
+
+
+@pytest.mark.interpreter
+def test_math_fma_invalid_rounding_mode(device):
+
+    @triton.jit
+    def kernel(Z, X, SIZE: tl.constexpr):
+        off = tl.arange(0, SIZE)
+        x = tl.load(X + off)
+        z = tl.math.fma(x, x, x, rounding_mode="invalid")
+        tl.store(Z + off, z)
+
+    x = to_triton(np.zeros(128, dtype="float32"), device=device, dst_type="float32")
+    z = to_triton(np.zeros(128, dtype="float32"), device=device, dst_type="float32")
+    with pytest.raises((triton.CompilationError, InterpreterError), match="Invalid rounding mode"):
+        kernel[(1, )](z, x, SIZE=128)
+
+
+@pytest.mark.interpreter
+def test_math_fma_directed_rounding_half(device):
+
+    @triton.jit
+    def kernel(Z, X, SIZE: tl.constexpr):
+        off = tl.arange(0, SIZE)
+        x = tl.load(X + off)
+        z = tl.math.fma(x, x, x, rounding_mode="rz")
+        tl.store(Z + off, z)
+
+    x = to_triton(np.zeros(128, dtype="float16"), device=device, dst_type="float16")
+    z = to_triton(np.zeros(128, dtype="float16"), device=device, dst_type="float16")
+    with pytest.raises((triton.CompilationError, InterpreterError), match="only supported for fp32 and fp64"):
+        kernel[(1, )](z, x, SIZE=128)
 
 
 @pytest.mark.interpreter
@@ -3202,6 +3318,75 @@ def test_load_store_same_ptr(device):
         else:
             kernel[(65536, )](x, num_warps=32)
         assert torch.all(x == 2)
+
+
+def _clmul_reference(x, y):
+    # Carry-less multiplication follows the same promotion rules as XOR.
+    dtype = np.bitwise_xor(x, y).dtype
+    bits = 1 if dtype == np.bool_ else np.iinfo(dtype).bits
+    x, y = np.broadcast_arrays(np.asarray(x, dtype=object), np.asarray(y, dtype=object))
+    result = np.zeros(x.shape, dtype=object)
+    for bit in range(bits):
+        result ^= ((y >> bit) & 1) * (x << bit)
+    unsigned = np.dtype("bool" if bits == 1 else f"uint{bits}")
+    return np.asarray(result & ((1 << bits) - 1), dtype=unsigned).view(dtype)
+
+
+@pytest.mark.interpreter
+@pytest.mark.parametrize("dtype_x, dtype_y", [
+    pytest.param(dtype_x, dtype_y, marks=pytest.mark.disable_warmup if 'float' in dtype_x + dtype_y else ())
+    for dtype_x in dtypes_with_bfloat16
+    for dtype_y in dtypes_with_bfloat16
+] + [('bool', 'bool')])
+@pytest.mark.parametrize("num_ctas", num_ctas_list)
+@pytest.mark.enable_warmup(min_capability=8, priority=1)
+def test_clmul(dtype_x, dtype_y, num_ctas, device):
+    expr = 'tl.clmul(x, y)'
+    if 'float' in dtype_x + dtype_y:
+        with pytest.raises(triton.TritonError, match='clmul requires integer operands'):
+            _test_binary(dtype_x, dtype_y, expr, numpy_expr='np.array([])', device=device, num_ctas=num_ctas)
+        return
+    numpy_expr = '_clmul_reference(x, y)'
+    dtype = _binary_op_dtype_override(dtype_x, dtype_y)
+    if dtype is not None:
+        dtype = np.dtype(dtype).name
+        numpy_expr = f'_clmul_reference(x.astype(np.{dtype}), y.astype(np.{dtype}))'
+    _test_binary(dtype_x, dtype_y, expr, numpy_expr, device=device, num_ctas=num_ctas, check_exact=True)
+
+
+@pytest.mark.interpreter
+@pytest.mark.parametrize("dtype_str", ["bool", *integral_dtypes])
+def test_clmul_edge_cases(dtype_str, device):
+
+    @triton.jit
+    def kernel(X, Y, Z, N: tl.constexpr):
+        rows = tl.arange(0, N)
+        cols = tl.arange(0, N)
+        x = tl.load(X + rows)[:, None]
+        y = tl.load(Y + cols)[None, :]
+        tl.store(Z + rows[:, None] * N + cols[None, :], tl.clmul(x, y))
+
+    dtype = np.dtype(dtype_str)
+    bits = 1 if dtype_str == "bool" else dtype.itemsize * 8
+    mask = (1 << bits) - 1
+    unsigned = np.dtype("bool" if bits == 1 else f"uint{bits}")
+    edges = [0, 1, 2 & mask, 3 & mask, mask, mask >> 1, 1 << (bits - 1), mask ^ (mask >> 1)]
+    rng = RandomState(17)
+    random = np.frombuffer(rng.bytes(8 * dtype.itemsize), dtype=unsigned)
+    values = np.concatenate((np.array(edges, dtype=unsigned), random))
+    x = values.view(dtype)
+    y = np.roll(values, 3).view(dtype)
+    n = len(x)
+    expected = _clmul_reference(values[:, None], np.roll(values, 3)[None, :]).view(dtype)
+
+    x_tri = to_triton(x, device=device)
+    y_tri = to_triton(y, device=device)
+    z_tri = to_triton(np.empty((n, n), dtype=dtype), device=device)
+    compiled = kernel[(1, )](x_tri, y_tri, z_tri, n)
+    np.testing.assert_array_equal(to_numpy(z_tri), expected)
+    if not is_interpreter() and bits > 1:
+        # LLVM may vectorize elementwise intrinsics, particularly on AMD.
+        assert re.search(rf"@llvm\.clmul\.(?:v\d+)?i{bits}\(", compiled.asm["llir"])
 
 
 @pytest.mark.interpreter
@@ -6095,7 +6280,8 @@ def test_scaled_dot(
                 num_warps=num_warps,
             )
             if not is_compile_warmup():
-                assert v_upcast.isfinite().all()
+                # Only a NaN scale (0xFF) makes its 32-element block non-finite.
+                assert (v_upcast.isfinite() == (scale != 0xFF).repeat_interleave(32, dim=-1)).all()
             if transposed:
                 v_upcast = v_upcast.mT
             return v_upcast
@@ -6161,6 +6347,13 @@ def test_scaled_dot(
         scale_x = None
     else:
         scale_y = None
+    # On AMD, the bf16/fp16 decomposition relies on the scaled upcast itself to
+    # turn the E8M0 NaN scale (0xFF) into NaN, so poison two scale blocks.
+    nan_scale = is_hip() and normal_type in ("bf16", "fp16")
+    if nan_scale:
+        mx_scale = scale_y if rhs_scale else scale_x
+        mx_scale[1, 0] = 0xFF
+        mx_scale[-1, -1] = 0xFF
 
     def make_finite(x, dtype):
         # e5m2 has too many non-finite values when sampled uniformly (1 / 32) and
@@ -6214,7 +6407,7 @@ def test_scaled_dot(
         large_tolerance = True
     atol = 2e-4 if large_tolerance else 1e-5
     rtol = 2e-2 if large_tolerance else 1e-2
-    torch.testing.assert_close(z, z_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(z, z_ref, atol=atol, rtol=rtol, equal_nan=nan_scale)
 
     # make sure ld/st are vectorized
     if is_cuda():

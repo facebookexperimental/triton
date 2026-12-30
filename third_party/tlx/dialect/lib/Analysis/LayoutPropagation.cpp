@@ -179,17 +179,24 @@ void LayoutBackwardPropagation::visitWarpSpecRegionArgs(
   }
 }
 
-// A rank-changing memdesc_reinterpret whose result layout is user pinned
-// (local_reinterpret with an explicit layout) is an independent view of the
-// same bytes: its layout says nothing about the source's, and the source's
-// layout must not overwrite it.
-static bool isPinnedRankChangingView(Operation *op) {
+bool isIndependentPinnedView(Operation *op) {
   auto reinterpret = dyn_cast<ttg::MemDescReinterpretOp>(op);
-  if (!reinterpret ||
-      !isa_and_nonnull<UserLayoutAttr>(reinterpret.getType().getEncoding()))
+  if (!reinterpret)
     return false;
   auto srcTy = cast<ttg::MemDescType>(reinterpret.getSrc().getType());
-  return srcTy.getRank() != reinterpret.getType().getRank();
+  auto dstTy = reinterpret.getType();
+  Attribute pin = dstTy.getEncoding();
+  if (!isa_and_nonnull<UserLayoutAttr>(pin))
+    return false;
+  Attribute srcPin = srcTy.getEncoding();
+  if (srcTy.getRank() != dstTy.getRank() ||
+      (isa_and_nonnull<UserLayoutAttr>(srcPin) && srcPin != pin))
+    return true;
+  return isa<ttg::SharedMemorySpaceAttr>(srcTy.getMemorySpace()) &&
+         srcTy.getElementType().isIntOrFloat() &&
+         dstTy.getElementType().isIntOrFloat() &&
+         srcTy.getElementType().getIntOrFloatBitWidth() !=
+             dstTy.getElementType().getIntOrFloatBitWidth();
 }
 
 static bool hasExplicitLayoutUserThroughAliases(Value root) {
@@ -231,7 +238,7 @@ LogicalResult LayoutBackwardPropagation::visitOperation(
     ArrayRef<const LayoutEncodingLattice *> results) {
   LDBG("Visiting operation " << *op << "\n");
   if (isa<tlx::ReleaseLayoutOp, tlx::LocalAliasOp>(op) ||
-      isPinnedRankChangingView(op))
+      isIndependentPinnedView(op))
     return success();
 
   if (isa<RegionBranchOpInterface, ttg::WarpSpecializePartitionsOp>(op))
@@ -241,7 +248,15 @@ LogicalResult LayoutBackwardPropagation::visitOperation(
   // them; see getViewSourceLayout.
   if (isa<ttg::MemDescTransOp>(op)) {
     LayoutEncoding resultLayoutEncoding = results[0]->getValue();
-    if (!resultLayoutEncoding.isUninitialized()) {
+    if (resultLayoutEncoding.isUnknown()) {
+      // Conflicting requirements widened the transposed view to unknown,
+      // whose encoding is null, so getViewSourceLayout has nothing concrete
+      // to remap. Poison the source the same way so neither side gets
+      // retagged into a verifier-incompatible pair.
+      ChangeResult changed = operands[0]->meet(resultLayoutEncoding);
+      propagateIfChanged(operands[0], changed);
+      visitWarpSpecRegionArgs(op, op->getOperand(0), resultLayoutEncoding);
+    } else if (!resultLayoutEncoding.isUninitialized()) {
       FailureOr<Attribute> srcEncoding =
           getViewSourceLayout(op, resultLayoutEncoding.getLayoutEncoding());
       if (failed(srcEncoding))
@@ -663,7 +678,7 @@ LogicalResult LayoutForwardPropagation::visitOperation(
            ttg::MemDescSubsliceOp, ttg::MemDescDynamicSubsliceOp,
            ttg::MemDescTransOp, ttg::MemDescReshapeOp, ttng::TMEMSubSliceOp,
            ttg::LocalAllocOp, ttng::TMEMAllocOp>(op) ||
-      isPinnedRankChangingView(op))
+      isIndependentPinnedView(op))
     return success();
 
   for (const auto [operandIdx, operandLattice] : llvm::enumerate(operands)) {

@@ -3,6 +3,7 @@
 #include "TritonAMDGPUTransforms/Passes.h"
 #include "TritonAMDGPUTransforms/WmmaGroup.h"
 #include "amd/lib/TritonAMDGPUTransforms/Utility.h"
+#include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/IR/TypeUtilities.h"
@@ -1167,7 +1168,7 @@ public:
         return failure();
       reshapeScale = *reshapeScaleOr;
     } else {
-      // This is an exponent carrier; restore NaNs after the native upcast.
+      // This is an exponent carrier; the upcast itself turns 0xFF into NaN.
       FloatType bf16Type = rewriter.getBF16Type();
       auto reshapeScaleOr = extendAndBroadcastScale(
           rewriter, dotOp, scale, bf16Type, resultType.clone(bf16Type), opIdx,
@@ -1187,8 +1188,9 @@ public:
           rewriter, loc, resultType, v, reshapeScale);
     }
 
-    // If the scale is NaN, return NaN, else return the scaled value.
-    return maskNan(rewriter, dotOp, result, scale, kDim);
+    // Every scaled-upcast lowering returns NaN for an E8M0 NaN scale
+    // (0xFF), so no per-element select is needed here.
+    return result;
   }
 
 private:
@@ -1288,6 +1290,16 @@ public:
     assert(mDim == nDim);
 
     auto warpsPerTile = planWarps(dotOp, oldShape, numWarps, {mDim, nDim});
+    if (oldShape.size() == 2 && oldShape[1] < nDim) {
+      auto shapePerCTA =
+          ttg::getShapePerCTA(cgaLayout.getCTASplitNum(), oldShape);
+      // Extra N warps repeat the same columns and replicate A.
+      while (warpsPerTile[1] > 1 &&
+             warpsPerTile[0] <= shapePerCTA[0] / (2 * mDim)) {
+        warpsPerTile[0] *= 2;
+        warpsPerTile[1] /= 2;
+      }
+    }
 
     // The pad pass asks before layouts exist, when the scale loads have no
     // order to vectorize against.

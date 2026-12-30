@@ -259,6 +259,8 @@ jobs:
       contents: write
       issues: write
       actions: write
+    env:
+      VERIFY_BEFORE_FILING: ${{ inputs.platform == 'h100' || inputs.platform == 'mi350' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -318,7 +320,7 @@ jobs:
           set -euo pipefail
           DATE="${VERSION##*.dev}"
           gh release download tlx-ops-bench --pattern "*.${PLATFORM}.json" --dir history
-          if [[ "${PLATFORM}" == "h100" ]]; then
+          if [[ "${VERIFY_BEFORE_FILING}" == "true" ]]; then
             python3 .github/scripts/tlx_ops_bench_regressions.py history \
               --platform "${PLATFORM}" --date "${DATE}" --out regressions.json
             python3 .github/scripts/tlx_ops_bench_ledger.py ingest \
@@ -347,10 +349,11 @@ jobs:
             regressions.json
             verify-specs.json
           if-no-files-found: ignore
-      - name: Queue pre-filing verification batch (H100 pilot)
-        if: inputs.platform == 'h100'
+      - name: Queue pre-filing verification batch
+        if: env.VERIFY_BEFORE_FILING == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ inputs.platform }}
           VERSION: ${{ inputs.version }}
         run: |
           python3 - <<'PY'
@@ -364,17 +367,18 @@ jobs:
           specs = json.loads(Path('verify-specs.json').read_text()) if Path('verify-specs.json').exists() else []
           if specs:
               repo = os.environ['GITHUB_REPOSITORY']
+              platform = os.environ['PLATFORM']
               inputs = {
                   'source_run_id': str(os.environ['GITHUB_RUN_ID']),
-                  'artifact_name': f"tlx-ops-regressions-h100-{os.environ['VERSION']}",
-                  'platform': 'h100',
+                  'artifact_name': f"tlx-ops-regressions-{platform}-{os.environ['VERSION']}",
+                  'platform': platform,
               }
               gh('POST', f'repos/{repo}/actions/workflows/bisect-tlx-ops-regression.yml/dispatches',
                  {'ref': 'main', 'inputs': inputs})
-              print(f'Queued pre-filing verification batch for h100 ({len(specs)} step(s))')
+              print(f'Queued pre-filing verification batch for {platform} ({len(specs)} step(s))')
           PY
       - name: Queue performance bisect jobs
-        if: inputs.platform != 'h100'
+        if: env.VERIFY_BEFORE_FILING != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}

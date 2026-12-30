@@ -114,3 +114,26 @@ def test_kernel_cache_hit_does_not_renormalize_layout(device, monkeypatch):
     for _ in range(10):
         _layout_constexpr_kernel.warmup(out, layout, grid=(1, ))
     assert not calls
+
+
+@triton.jit
+def _pinned_load_plus_expanded_range_kernel(x_ptr, out_ptr, N: tl.constexpr, TPW: tl.constexpr, NW: tl.constexpr):
+    buf = tlx.local_alloc((N, 1), tl.int32, 1)
+    rows = tl.arange(0, N)[:, None]
+    tlx.local_store(tlx.local_view(buf, 0), tl.load(x_ptr + rows))
+    pinned: tl.constexpr = tlx.layout(shape=((TPW, NW), (N // (TPW * NW), )), stride=((1, TPW), (TPW * NW, )))
+    w = tlx.local_load(tlx.local_view(buf, 0), layout=pinned)
+    rows2 = tl.arange(0, N)[:, None]
+    tl.store(out_ptr + rows2, w + rows2)
+
+
+def test_pinned_local_load_meets_expanded_arange(device):
+    """Adding `tl.arange(0, N)[:, None]` to a `local_load(layout=...)` result
+    pins the expand_dims result, so its operand must take the matching slice
+    layout instead of failing expand_dims's inferred-type check."""
+    N, NW = 512, 4
+    tpw = triton.runtime.driver.active.get_current_target().warp_size
+    x = torch.randint(0, 1000, (N, 1), dtype=torch.int32, device=device)
+    out = torch.empty_like(x)
+    _pinned_load_plus_expanded_range_kernel[(1, )](x, out, N, tpw, NW, num_warps=NW)
+    torch.testing.assert_close(out, x + torch.arange(N, dtype=torch.int32, device=device)[:, None])
