@@ -129,6 +129,58 @@ static Value getMemDescBase(Value value) {
   }
 }
 
+// The full barrier of the channel `store` fills: the one every consumer
+// partition waits on after taking its view of the buffer. Null when a consumer
+// has no such wait or two consumers disagree.
+static Value findChannelFullBarrier(ttg::LocalStoreOp store) {
+  auto ws = store->getParentOfType<ttg::WarpSpecializeOp>();
+  if (!ws)
+    return {};
+  Value buffer = getMemDescBase(store.getDst());
+  Value fullBarrier;
+  bool consistent = true;
+  SmallVector<Region *> partitions(ws.getPartitionRegions());
+  partitions.push_back(&ws.getDefaultRegion());
+  for (Region *partition : partitions) {
+    if (partition->isAncestor(store->getParentRegion()))
+      continue;
+    partition->walk([&](ttg::MemDescIndexOp view) {
+      if (getMemDescBase(view.getResult()) != buffer)
+        return;
+      Operation *op = view->getNextNode();
+      while (op && !isa<ttng::WaitBarrierOp>(op))
+        op = op->getNextNode();
+      Value barrier =
+          op ? getMemDescBase(cast<ttng::WaitBarrierOp>(op).getAlloc())
+             : Value();
+      consistent &= barrier && (!fullBarrier || fullBarrier == barrier);
+      fullBarrier = barrier;
+    });
+  }
+  return consistent ? fullBarrier : Value();
+}
+
+// The arrival that publishes `store` to its consumers. Fails unless exactly one
+// single-count arrival on the channel's full barrier follows in the block.
+static FailureOr<ttng::ArriveBarrierOp>
+findDestinationFullArrival(ttg::LocalStoreOp store) {
+  Value fullBarrier = findChannelFullBarrier(store);
+  if (!fullBarrier)
+    return failure();
+  ttng::ArriveBarrierOp arrival;
+  for (Operation *op = store->getNextNode(); op; op = op->getNextNode()) {
+    auto arrive = dyn_cast<ttng::ArriveBarrierOp>(op);
+    if (!arrive || getMemDescBase(arrive.getAlloc()) != fullBarrier)
+      continue;
+    if (arrival)
+      return failure();
+    arrival = arrive;
+  }
+  if (!arrival || arrival.getCount() != 1)
+    return failure();
+  return arrival;
+}
+
 static FailureOr<ttg::LocalStoreOp>
 findExchangeStore(ttng::TwoCTAPeerGatherOp gather,
                   ttng::TwoCTAPeerRelayOp relay) {
@@ -214,11 +266,11 @@ static Value indexBarrierLike(OpBuilder &builder, Location loc, Value barrier,
                                      likeIndex.getIndex());
 }
 
-static LogicalResult addExpectedArrival(Value barrier) {
-  Value base = barrier;
-  while (auto index = base.getDefiningOp<ttg::MemDescIndexOp>())
-    base = unwrapWarpSpecializeCapture(index.getSrc());
-  base = unwrapWarpSpecializeCapture(base);
+// Raises the barrier's initial count from 1 to 2. `extended` holds the
+// initializers already raised for another gather on the same barrier.
+static LogicalResult
+addExpectedArrival(Value barrier, DenseSet<ttng::InitBarrierOp> &extended) {
+  Value base = getMemDescBase(barrier);
 
   ttng::InitBarrierOp initializer;
   for (Operation *user : base.getUsers()) {
@@ -235,8 +287,11 @@ static LogicalResult addExpectedArrival(Value barrier) {
   }
   if (!initializer)
     return failure();
-  if (initializer.getCount() > 2)
+  if (extended.contains(initializer))
+    return success();
+  if (initializer.getCount() != 1)
     return failure();
+  extended.insert(initializer);
   initializer->setAttr(
       "count", IntegerAttr::get(initializer.getCountAttr().getType(), 2));
   return success();
@@ -357,9 +412,10 @@ splitStoredTmem(OpBuilder &builder, Location loc, Value source,
   return std::pair<Value, Value>{loadHalf(0), loadHalf(halfN)};
 }
 
-static LogicalResult materializeGather(ttng::TwoCTAPeerGatherOp gather,
-                                       ttng::TwoCTAPeerRelayOp relay,
-                                       Value &mmaFullBase) {
+static LogicalResult
+materializeGather(ttng::TwoCTAPeerGatherOp gather,
+                  ttng::TwoCTAPeerRelayOp relay, Value &mmaFullBase,
+                  DenseSet<ttng::InitBarrierOp> &extended) {
   auto destinationStore = findDestinationStore(gather);
   if (failed(destinationStore))
     return gather.emitError(
@@ -371,20 +427,16 @@ static LogicalResult materializeGather(ttng::TwoCTAPeerGatherOp gather,
       return gather.emitError(
           "expected exactly one AutoWS peer-exchange staging store");
   }
-  auto destinationFullArrivals = findDestinationFullArrivals(*destinationStore);
-  if (destinationFullArrivals.empty())
+  auto destinationFullArrival = findDestinationFullArrival(*destinationStore);
+  if (failed(destinationFullArrival))
     return gather.emitError(
-        "expected an AutoWS full-barrier arrival after the gather store");
+        "expected exactly one single-count arrival on the full barrier the "
+        "gather's consumers wait on");
 
   ttng::WaitBarrierOp relayWait = relay ? findRelayWait(relay) : nullptr;
   Value relayFullBase =
       relayWait ? getMemDescBase(relayWait.getAlloc()) : Value();
   ttng::ArriveBarrierOp relayFullArrival;
-  ttng::ArriveBarrierOp destinationFullArrival;
-  for (ttng::ArriveBarrierOp arrival : destinationFullArrivals) {
-    if (!destinationFullArrival)
-      destinationFullArrival = arrival;
-  }
   if (relay) {
     for (ttng::ArriveBarrierOp arrival :
          findDestinationFullArrivals(*exchangeStore)) {
@@ -395,8 +447,6 @@ static LogicalResult materializeGather(ttng::TwoCTAPeerGatherOp gather,
       }
     }
   }
-  if (!destinationFullArrival)
-    return gather.emitError("could not identify the dQ MMA full barrier");
   if (relay && !relayFullArrival)
     return gather.emitError("could not identify the relay full barrier");
 
@@ -495,14 +545,15 @@ static LogicalResult materializeGather(ttng::TwoCTAPeerGatherOp gather,
       cast<RankedTensorType>(lhsPayload.getType()).getNumElements() *
       sourceType.getElementTypeBitWidth() / 8;
   Value predTrue = arith::ConstantIntOp::create(builder, loc, 1, 1);
-  Value fullBarrier =
-      relay ? relayFullArrival.getAlloc() : destinationFullArrival.getAlloc();
-  if (!relay && failed(addExpectedArrival(fullBarrier)))
+  Value fullBarrier = relay ? relayFullArrival.getAlloc()
+                            : (*destinationFullArrival).getAlloc();
+  if (!relay && failed(addExpectedArrival(fullBarrier, extended)))
     return gather.emitError(
         "could not update the AutoWS full-barrier arrival count");
-  if (relay && failed(addExpectedArrival(destinationFullArrival.getAlloc())))
+  if (relay && failed(addExpectedArrival((*destinationFullArrival).getAlloc(),
+                                         extended)))
     return gather.emitError("could not update the dQ MMA full-barrier count");
-  mmaFullBase = getLocalMemDescBase(destinationFullArrival.getAlloc());
+  mmaFullBase = getLocalMemDescBase((*destinationFullArrival).getAlloc());
   Operation *fullBarrierDef = fullBarrier.getDefiningOp();
   Operation *destinationStoreOp = (*destinationStore).getOperation();
   if (fullBarrierDef &&
@@ -616,14 +667,32 @@ public:
         [&](ttng::TwoCTAPeerGatherOp gather) { gathers.push_back(gather); });
     getOperation().walk(
         [&](ttng::TwoCTAPeerRelayOp relay) { relays.push_back(relay); });
+    if (gathers.empty() && relays.empty())
+      return;
+
+    // The lowering uses cluster ranks 0 and 1 as the pair, so the cluster must
+    // hold exactly one pair.
+    int clusterSize = 1;
+    for (int dim : ttg::TritonGPUDialect::getClusterDims(getOperation()))
+      clusterSize *= dim;
+    if (clusterSize != 2) {
+      Operation *op = gathers.empty() ? relays.front().getOperation()
+                                      : gathers.front().getOperation();
+      op->emitError("two-CTA peer exchange requires a cluster of exactly two "
+                    "CTAs, got ")
+          << clusterSize;
+      return signalPassFailure();
+    }
+
     if (relays.size() > 1) {
       relays.front().emitError("expected at most one 2-CTA relay per kernel");
       return signalPassFailure();
     }
     ttng::TwoCTAPeerRelayOp relay = relays.empty() ? nullptr : relays.front();
     Value mmaFullBase;
+    DenseSet<ttng::InitBarrierOp> extended;
     for (auto gather : gathers) {
-      if (failed(materializeGather(gather, relay, mmaFullBase))) {
+      if (failed(materializeGather(gather, relay, mmaFullBase, extended))) {
         signalPassFailure();
         return;
       }
