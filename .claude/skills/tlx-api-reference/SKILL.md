@@ -18,7 +18,8 @@ description: >
 | `tlx.async_task([task_ids])` | Assign code to specific task IDs (e.g., `[0]` = producer, `[1,2]` = consumers) | Both |
 | `tlx.async_task(num_warps=N, num_regs=R)` | Explicit warp/register allocation for a task | Both |
 | `tlx.async_task("default", num_regs=R)` | Default task for code outside explicit tasks | Both |
-| `tlx.async_task_replica_id()` | Returns replica ID inside an async region | Both |
+| `tlx.async_task(num_warps=N, replicate=R, share_code=True)` | One region run by R warp groups of N warps (one copy of the code, not R); `async_task_replica_id()` is then a runtime `int32`. Buffers allocated in the task, scratch and warp group barriers are per replica; no TMEM or global scratch allocs in the task | NVIDIA |
+| `tlx.async_task_replica_id()` | Returns replica ID inside an async region (constexpr, or a runtime value with `share_code`) | Both |
 
 ### Warp specialization skeleton
 

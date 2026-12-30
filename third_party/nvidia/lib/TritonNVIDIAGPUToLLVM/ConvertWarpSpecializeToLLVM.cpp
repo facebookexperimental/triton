@@ -71,6 +71,27 @@ public:
     return b.i32_val(barIdx);
   }
 
+  FailureOr<Value> getReplicaBarrierHandle(TritonLLVMIRRewriter &b,
+                                           WarpSpecializeOp ws,
+                                           unsigned partitionIdx,
+                                           unsigned firstIdx,
+                                           unsigned numReplicas) override {
+    unsigned firstBarIdx = firstIdx + kNumReservedBarriers;
+    if (firstBarIdx + numReplicas > kNumBarriers) {
+      return mlir::emitError(b.getLoc(), "cannot support more than ")
+             << (kNumBarriers - kNumReservedBarriers)
+             << " warp group partitions";
+    }
+    int32_t startId = (*ws.getWarpGroupStartIds())[partitionIdx];
+    unsigned replicaThreads =
+        ws.getPartitionNumWarps()[partitionIdx] * numThreadsPerWarp;
+    Value tid = NVVM::ThreadIdXOp::create(b, b.getLoc(), b.getI32Type());
+    Value replica = b.udiv(b.sub(tid, b.i32_val(startId * numThreadsPerWarp)),
+                           b.i32_val(replicaThreads));
+    replica = LLVM::NVIDIA::shuffleIdx(b.getLoc(), b, replica, 0);
+    return Value(b.add(b.i32_val(firstBarIdx), replica));
+  }
+
   void createBarrier(TritonLLVMIRRewriter &b, unsigned numWarps,
                      Value handle) override {
     unsigned numThreads = numWarps * numThreadsPerWarp;
