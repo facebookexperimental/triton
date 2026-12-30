@@ -2480,6 +2480,8 @@ static void serializeDataPartitionedOps(triton::FuncOp &funcOp) {
     if (ids.size() < 2)
       return;
 
+    const DenseMap<Operation *, int64_t> slicedId = partitionId;
+
     // Auxiliary layout conversions are sometimes built explicitly instead of
     // through cloneAndSetResultType.  Infer their partition from a unique
     // marked operand so users move with their producer.
@@ -2521,19 +2523,23 @@ static void serializeDataPartitionedOps(triton::FuncOp &funcOp) {
         candidates.push_back(&op);
     }
     DenseSet<Operation *> candidateSet(candidates.begin(), candidates.end());
-    // Memory order that SSA does not show. Slices only touch their own part of
-    // a buffer, so marked ops may be regrouped, but an unmarked op (a flag
-    // store, atomic, barrier or shared load) keeps its order with every op it
-    // conflicts with, i.e. when at least one of the two writes.
+    // Memory order that SSA does not show. Two slices only touch their own part
+    // of a buffer, so their ops may be regrouped. Any other pair that conflicts
+    // keeps its order, including an op whose partition was only inferred, such
+    // as a flag store.
     DenseMap<Operation *, SmallVector<Operation *>> orderedAfter;
     SmallVector<std::pair<Operation *, MemoryUses>> memoryOps;
+    auto inDifferentSlices = [&](Operation *a, Operation *b) {
+      auto itA = slicedId.find(a), itB = slicedId.find(b);
+      return itA != slicedId.end() && itB != slicedId.end() &&
+             itA->second != itB->second;
+    };
     for (Operation *op : candidates) {
       MemoryUses uses = getMemoryUses(op);
       if (uses.empty())
         continue;
       for (auto &[before, beforeUses] : memoryOps)
-        if ((!partitionId.count(op) || !partitionId.count(before)) &&
-            mayConflict(beforeUses, uses))
+        if (!inDifferentSlices(op, before) && mayConflict(beforeUses, uses))
           orderedAfter[op].push_back(before);
       memoryOps.push_back({op, std::move(uses)});
     }
