@@ -261,6 +261,63 @@ def buffer_atomic_add(
 
 
 @tl.builtin
+def buffer_atomic_load(
+    ptr,
+    offsets,
+    mask=None,
+    sem=None,
+    scope=None,
+    load_all_lanes=False,
+    _semantic=None,
+):
+    """
+    AMD buffer atomic load from a scalar global pointer and i32 tensor offsets.
+
+    Masked-off and out-of-bounds elements read zero. By default, one thread
+    loads each logical element and the compiler distributes that value to
+    every register replicating the element, so all replicas agree;
+    ``sem`` then defaults to ``"acquire"``.
+
+    With ``load_all_lanes=True``, every thread owning a register copy issues
+    its own load instead, across lanes, waves and CTAs alike, and the result
+    needs no shuffle, shared-memory broadcast, or barrier. That form only
+    supports ``sem="relaxed"`` (its default), and it orders nothing: replicas
+    may observe different values while another agent is updating memory, so
+    use it only in a protocol that accepts that, such as repeating the load
+    until each owner's copy carries an expected tag. After such a poll
+    succeeds, the caller still needs whatever fence, barrier, or acquire its
+    protocol requires before reading the published data. Pin ``offsets`` with
+    ``tlx.require_layout`` when the owners matter.
+    """
+    _verify_buffer_ops(ptr, offsets, mask)
+
+    load_all_lanes = tl._unwrap_if_constexpr(load_all_lanes)
+    assert isinstance(load_all_lanes, bool), f"load_all_lanes must be a bool, got {load_all_lanes!r}"
+    sem = tl._unwrap_if_constexpr(sem)
+    if sem is None:
+        sem = "relaxed" if load_all_lanes else "acquire"
+    assert sem in ("acquire", "relaxed"), f'buffer_atomic_load sem must be "acquire" or "relaxed", got {sem!r}'
+    assert not load_all_lanes or sem == "relaxed", "buffer_atomic_load load_all_lanes requires relaxed semantics"
+
+    mask = tl._unwrap_if_constexpr(mask)
+    if mask is not None:
+        mask = _semantic.to_tensor(mask)
+        mask = _semantic.cast(mask, tl.int1)
+        offsets, mask = _semantic.broadcast_impl_value(offsets, mask)
+
+    element_ty = ptr.type.scalar.element_ty
+    handle = _semantic.builder.create_buffer_atomic_load(
+        ptr.handle,
+        offsets.handle,
+        _semantic._str_to_sem(sem),
+        _semantic._str_to_scope(tl._unwrap_if_constexpr(scope)),
+        mask.handle if mask is not None else None,
+        load_all_lanes,
+    )
+    return tl.tensor(handle, tl.block_type(element_ty, offsets.type.get_block_shapes()))
+
+
+@tl.builtin
 def buffer_load_to_local(
     dest: tlx.buffered_tensor,
     ptr,

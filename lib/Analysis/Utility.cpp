@@ -2156,8 +2156,15 @@ BarrierStages getAtomicBarrierStages(MemSemantic semantic,
   return stages;
 }
 
+static bool loadsResultOnAllLanes(Operation *op) {
+  auto atomic = dyn_cast<AtomicOpInterface>(op);
+  return atomic && atomic.loadsResultOnAllLanes();
+}
+
 std::optional<int32_t> getAtomicResultShuffleMask(Value result) {
-  if (result.use_empty() ||
+  // A load on every owner needs no shuffle, shared-memory broadcast, scratch,
+  // or ordering barrier.
+  if (result.use_empty() || loadsResultOnAllLanes(result.getDefiningOp()) ||
       result.getDefiningOp()->getParentOfType<gpu::ThreadScopeOp>())
     return 0;
 
@@ -2183,7 +2190,7 @@ std::optional<int32_t> getAtomicResultShuffleMask(Value result) {
 
 bool atomicResultHasCTABroadcast(Operation *op) {
   if (op->getNumResults() != 1 || op->getResult(0).use_empty() ||
-      op->getParentOfType<gpu::ThreadScopeOp>())
+      loadsResultOnAllLanes(op) || op->getParentOfType<gpu::ThreadScopeOp>())
     return false;
   return getResultScratchBroadcastMask(op).value_or(0) != 0;
 }

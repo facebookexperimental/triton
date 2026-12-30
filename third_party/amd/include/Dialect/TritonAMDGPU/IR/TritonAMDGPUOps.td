@@ -666,7 +666,7 @@ def BufferAtomicLoadOp : TT_AMDGPU_Op<"buffer_atomic_load", [
   FoldTruePredicate,
   AttrSizedOperandSegments,
   SameLoadStoreOperandsAndResultEncoding,
-  AtomicOpInterface,
+  DeclareOpInterfaceMethods<AtomicOpInterface, ["loadsResultOnAllLanes"]>,
   TypesMatchWith<"result element type matches the element type of ptr", "result", "ptr", "$_self", "::mlir::triton::amdgpu::elementTypeMatchesBufferBase">,
   TypesMatchWith<"result and offsets have the same shape", "result", "offsets", "getI32SameShape($_self)">,
   TypesMatchWith<"result and mask have the same shape", "result", "mask", "getI1SameShape($_self)",
@@ -680,6 +680,16 @@ def BufferAtomicLoadOp : TT_AMDGPU_Op<"buffer_atomic_load", [
       descriptor; `offsets` and `soffset` count elements). Masked-off and
       out-of-bounds elements read zero. The load is never removed, merged or
       hoisted, so it can poll a flag.
+
+      By default one thread loads each logical element and the compiler
+      distributes that value to every register replicating the element, so
+      all replicas agree. With `load_all_lanes`, every thread owning a
+      register copy issues its own relaxed load instead, across lanes, waves
+      and CTAs alike: there is no replica deduplication, shuffle,
+      shared-memory broadcast, or barrier. Replicas may therefore observe
+      different values while another agent is updating memory, so this form
+      is for protocols that accept that, such as repeating the load until
+      each owner's copy carries an expected tag.
     }];
     let arguments = (ins
       // Like tt.atomic_load, model the load as also writing so that
@@ -690,7 +700,8 @@ def BufferAtomicLoadOp : TT_AMDGPU_Op<"buffer_atomic_load", [
       Optional<TT_BoolTensor>:$mask,
       Optional<TTAMDG_ScalarOffset>:$soffset,
       TT_MemSemanticAttr:$sem,
-      TT_MemSyncScopeAttr:$scope
+      TT_MemSyncScopeAttr:$scope,
+      DefaultValuedAttr<BoolAttr, "false">:$load_all_lanes
     );
     let results = (outs TT_Tensor:$result);
 

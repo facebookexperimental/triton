@@ -206,6 +206,21 @@ def AtomicOpInterface : OpInterface<"AtomicOpInterface"> {
       /*defaultImplementation=*/[{
         return $_op.getSem();
       }]
+    >,
+    InterfaceMethod<
+      /*desc=*/[{
+        Return true when every thread owning a register copy of a result
+        element loads that element itself, leaving no result to distribute
+        between threads. Replicas may then differ while another agent is
+        updating memory.
+      }],
+      /*retType=*/"bool",
+      /*methodName=*/"loadsResultOnAllLanes",
+      /*args=*/(ins),
+      /*methodBody=*/[{}],
+      /*defaultImplementation=*/[{
+        return false;
+      }]
     >
   ];
 }
