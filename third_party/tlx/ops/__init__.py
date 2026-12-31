@@ -230,6 +230,10 @@ def _flash_attn_varlen_impl_for_device(device):
 def mm(a, b, *, out=None, space=None, b_static=False):
     """`a @ b`, for `(M, K) @ (K, N)` fp16/bf16. Either operand may be column-major;
     sm100 and sm107 also take either layout with a padded leading dimension.
+    gfx1250 covers decode widths only: BF16, M <= 64, K a multiple of 128,
+    row-major `a` and column-major `b` (a row-major `[N, K]` weight,
+    transposed); its split-K reduction is deterministic but its schedule
+    depends on M.
 
     This op is currently forward-only.
 

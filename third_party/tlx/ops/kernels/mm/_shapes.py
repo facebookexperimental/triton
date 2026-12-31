@@ -834,6 +834,24 @@ FOCUS_SUITES = (
             for m in (2, 4, 8, 16, 32, 64)),
     ),
     FocusSuite(
+        # The rest of the Muse Spark TP8 decode GEMMs: the joint pooler + router weight, its 512-row shard, the
+        # 1024-column post-expert shard and the LM head, plus M = 1 and odd row counts on every decode shape.
+        name="gfx1250_1",
+        op="mm",
+        shapes=tuple(
+            MMShape(m, n, k, (k, 1), (1, k), "bf16")
+            for n, k in ((4608, 8192), (512, 8192), (1024, 4096), (25256, 8192))
+            for m in (1, 2, 4, 8, 16, 32, 64)) + tuple(
+                MMShape(m, n, k, (k, 1), (1, k), "bf16")
+                for n, k in ((2304, 8192), (8192, 1024), (8192, 4096))
+                for m in (1, 3, 17, 63)),
+    ),
+    FocusSuite(
+        name="gfx1250_all",
+        op="mm",
+        includes=("gfx950_5", "gfx1250_1"),
+    ),
+    FocusSuite(
         name="gfx942_2",
         op="mm",
         includes=("gfx950_2", ),
@@ -863,6 +881,7 @@ DEFAULT_SUITES = {
     "sm100": ("sm100_1", "sm100_2"),
     "gfx950": ("gfx950_all", ),
     "gfx942": ("gfx942_all", ),
+    "gfx1250": ("gfx1250_all", ),
 }
 FOCUS = FocusRegistry("mm", FOCUS_SUITES, DEFAULT_SUITES)
 
