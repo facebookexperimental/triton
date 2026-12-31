@@ -50,6 +50,14 @@ def test_table_plans_are_launchable():
                 assert plan.BNS & (plan.BNS - 1) == 0 and 1 <= plan.NSUB <= 3 and K % plan.BK == 0
 
 
+def _variants(plan):
+    """The plan with each optional optimization switched off, as the ablations run it."""
+    gfx1250 = _gfx1250()
+    if isinstance(plan, gfx1250._SubtiledPlan):
+        return [plan]
+    return [plan, plan._replace(ADV=0)]
+
+
 @pytest.mark.parametrize("M", [1, 5, 16, 33, 64])
 @pytest.mark.parametrize("N,K", [(777, 1024), (4096, 128), (3000, 8192), (520, 4096)])
 def test_heuristic_plans_are_launchable(M, N, K):
@@ -70,6 +78,16 @@ def test_focus_shapes(shape):
 def test_heuristic_shapes(M, N, K, pad):
     a, b = _operands(M, N, K, pad=pad, seed=M + N + K)
     _check(tlx_ops.mm(a, b), a, b)
+
+
+@requires_gfx1250
+@pytest.mark.parametrize("N,K", [(2304, 8192), (8192, 1024), (1024, 4096), (25256, 8192)])
+@pytest.mark.parametrize("M", [1, 8, 33, 64])
+def test_optimizations_switched_off(M, N, K):
+    gfx1250 = _gfx1250()
+    a, b = _operands(M, N, K, seed=M)
+    for plan in _variants(gfx1250.plan_for(M, N, K, torch.cuda.get_device_properties(0).multi_processor_count)):
+        _check(gfx1250.launch(a, b, torch.empty((M, N), device="cuda", dtype=torch.bfloat16), plan), a, b)
 
 
 @requires_gfx1250
