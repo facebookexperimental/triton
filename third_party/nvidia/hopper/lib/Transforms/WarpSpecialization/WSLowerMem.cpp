@@ -214,6 +214,9 @@ LogicalResult doConvertDescriptorLoadsToNVWS(triton::FuncOp funcOp) {
     if (soleStore && !isValidTMADestEncoding(
                          soleStore.getDst().getType().getEncoding(), descEnc))
       soleStore = nullptr;
+    // A store in a nested region may be conditional; keep it.
+    if (soleStore && soleStore->getBlock() != load->getBlock())
+      soleStore = nullptr;
     Attribute fusedEncoding;
     if (soleAlloc) {
       if (auto encoding = getTMAWritableEncoding(
