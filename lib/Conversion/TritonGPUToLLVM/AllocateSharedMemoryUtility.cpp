@@ -92,6 +92,13 @@ void attachAllocationSizeAndOffsetAttr(ModuleOp mod,
                                        ModuleAllocation &allocation) {
   MLIRContext *ctx = mod.getContext();
   auto i32Ty = IntegerType::get(ctx, 32);
+  // A buffer of an op in a replicated partition holds one copy per replica.
+  auto setReplicaStride = [&](Operation *op, int size) {
+    int numReplicas = triton::gpu::lookupNumReplicas(op);
+    if (numReplicas > 1)
+      op->setAttr(triton::gpu::AttrReplicaStrideName,
+                  IntegerAttr::get(i32Ty, size / numReplicas));
+  };
 
   mod.walk<mlir::WalkOrder::PreOrder>([&](FunctionOpInterface funcOp) {
     auto *funcAllocation = allocation.getFuncData(funcOp);
@@ -101,6 +108,7 @@ void attachAllocationSizeAndOffsetAttr(ModuleOp mod,
       if (oBufferId != Allocation::InvalidBufferId) {
         int offset = funcAllocation->getOffset(oBufferId);
         op->setAttr("allocation.offset", IntegerAttr::get(i32Ty, offset));
+        setReplicaStride(op, funcAllocation->getAllocatedSize(oBufferId));
         return;
       }
 
@@ -127,6 +135,7 @@ void attachAllocationSizeAndOffsetAttr(ModuleOp mod,
       // Standard single offset for non-partitioned tensors
       int offset = funcAllocation->getOffset(bufferIds[0]);
       op->setAttr("allocation.offset", IntegerAttr::get(i32Ty, offset));
+      setReplicaStride(op, funcAllocation->getAllocatedSize(bufferIds[0]));
     });
     return WalkResult::skip();
   });

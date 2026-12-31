@@ -225,6 +225,11 @@ public:
       tid = LLVM::SubOp::create(rewriter, loc, tid, b.i32_val(*startId));
 
     Value warpId = b.udiv(tid, b.i32_val(32));
+    if (getWarpGroupNumReplicas(rewriter.getInsertionBlock()) > 1) {
+      // The warp ID within the executing replica.
+      warpId =
+          b.and_(warpId, b.i32_val(triton::gpu::lookupNumWarps(op) - 1));
+    }
     if (!op.getOmitUniformHint()) {
       // This indicates to PTXAS that the result and its derived values are
       // uniform across the warp. For example, if a branch condition derives
