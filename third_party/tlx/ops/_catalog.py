@@ -236,6 +236,17 @@ CATALOG: tuple[OpSpec, ...] = (
         requires=frozenset(),
     ),
     OpSpec(
+        op="mm",
+        arch="gfx1250",
+        variant="decode_tdm",
+        impl="triton.tlx.ops.kernels.mm.gfx1250:mm",
+        invariant_vocab=_GEMM_DIMS,
+        dtypes=_BF16,
+        # Decode widths only; the kernel also declines a row-major b and unaligned TDM bases or row strides.
+        accepts=lambda d: 0 < d["M"] <= 64 and d["N"] > 0 and d["K"] > 0 and d["K"] % 128 == 0,
+        requires=frozenset(),
+    ),
+    OpSpec(
         op="int4_embedding",
         arch="sm90",
         variant="gather_dequant",
