@@ -1036,9 +1036,168 @@ def _streamk_kernel_gfx942(a_ptr, b_ptr, bias_ptr, c_ptr, ws_ptr, flag_ptr, M, N
                      mask=(rows[:, None] < M) & (cols[None, :] < N))
         else:
             tl.store(ws_tile + pid * BLOCK_M * BLOCK_N, acc, cache_modifier=".cg")
+            # tl.debug_barrier() does not wait for the other waves' stores, and the release below only waits for its
+            # own wave's, so every wave waits for its partial stores first.
+            pid = tl.inline_asm_elementwise("s_waitcnt vmcnt(0)", "=s,0,~{memory}", [pid], dtype=pid.dtype,
+                                            is_pure=False, pack=1)
             tl.debug_barrier()
             tl.atomic_xchg(flag_ptr + pid, 1, sem="release", scope="gpu")
         it += k1 - k0
+
+
+@triton.jit
+def _pipeline_global_loads_gfx942(a_ptr, b_ptr, a_top, a_bottom, b_offsets, k):
+    return (tlx.buffer_load(a_ptr, a_top + k, contiguity=8), tlx.buffer_load(a_ptr, a_bottom + k, contiguity=8),
+            tlx.buffer_load(b_ptr, b_offsets + k, contiguity=8))
+
+
+@triton.jit
+def _pipeline_local_store_gfx942(top_buf, bottom_buf, b_buf, top, bottom, b):
+    tlx.local_store(top_buf, top)
+    tlx.local_store(bottom_buf, bottom)
+    tlx.local_store(b_buf, b)
+
+
+@triton.jit
+def _big_tile_local_load_gfx942(top_buf, bottom_buf, b_buf, dot_a: tl.constexpr, dot_b: tl.constexpr,
+                                BLOCK_K: tl.constexpr, HALF_N: tl.constexpr):
+    top = tlx.local_load(top_buf, relaxed=True)
+    bottom = tlx.local_load(bottom_buf, relaxed=True)
+    left = tlx.local_load(tlx.local_slice(b_buf, [0, 0], [BLOCK_K, HALF_N]), relaxed=True)
+    right = tlx.local_load(tlx.local_slice(b_buf, [0, HALF_N], [BLOCK_K, HALF_N]), relaxed=True)
+    return (tlx.require_layout(top, dot_a, pin=True), tlx.require_layout(bottom, dot_a, pin=True),
+            tlx.require_layout(left, dot_b, pin=True), tlx.require_layout(right, dot_b, pin=True))
+
+
+@triton.jit
+def _big_tile_step_gfx942(top_buf, bottom_buf, b_buf, g_top, g_bottom, g_b, top, bottom, left, right, acc_tl, acc_bl,
+                          acc_tr, acc_br, a_ptr, b_ptr, a_top, a_bottom, b_offsets, k, dot_a: tl.constexpr,
+                          dot_b: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+                          MFMA_PER_WRITE: tl.constexpr, MFMA_PER_READ: tl.constexpr, WAVES_N: tl.constexpr,
+                          SPREAD_LOADS: tl.constexpr):
+    # Before the first barrier: write the next tile, multiply this tile's left column half, issue global loads.
+    _pipeline_local_store_gfx942(top_buf, bottom_buf, b_buf, g_top, g_bottom, g_b)
+    acc_tl = tl.dot(top, left, acc_tl)
+    acc_bl = tl.dot(bottom, left, acc_bl)
+    if SPREAD_LOADS:
+        g_top = tlx.buffer_load(a_ptr, a_top + k, contiguity=8)
+        g_bottom = tlx.buffer_load(a_ptr, a_bottom + k, contiguity=8)
+    else:
+        g_top, g_bottom, g_b = _pipeline_global_loads_gfx942(a_ptr, b_ptr, a_top, a_bottom, b_offsets, k)
+    for _ in tl.static_range((BLOCK_M + BLOCK_N) * BLOCK_K // 2048):
+        tlx.amd_sched_group_barrier(0x200, 1, 0)
+        tlx.amd_sched_group_barrier(0x8, MFMA_PER_WRITE, 0)
+        tlx.amd_sched_group_barrier(0x20, 1, 0)
+        tlx.amd_sched_group_barrier(0x8, MFMA_PER_WRITE, 0)
+    # After it: read the next tile back while multiplying this tile's right column half.
+    n_top, n_bottom, n_left, n_right = _big_tile_local_load_gfx942(top_buf, bottom_buf, b_buf, dot_a, dot_b, BLOCK_K,
+                                                                   BLOCK_N // 2)
+    if SPREAD_LOADS:
+        g_b = tlx.buffer_load(b_ptr, b_offsets + k, contiguity=8)
+    acc_tr = tl.dot(top, right, acc_tr)
+    acc_br = tl.dot(bottom, right, acc_br)
+    READS: tl.constexpr = (BLOCK_M * WAVES_N // 4 + BLOCK_N // WAVES_N) * BLOCK_K // 512
+    READS_PER_LOAD: tl.constexpr = READS // (BLOCK_N * BLOCK_K // 2048)
+    for i in tl.static_range(READS):
+        tlx.amd_sched_group_barrier(0x100, 1, 0)
+        tlx.amd_sched_group_barrier(0x8, MFMA_PER_READ, 0)
+        if SPREAD_LOADS and i % READS_PER_LOAD == 0:
+            tlx.amd_sched_group_barrier(0x20, 1, 0)
+    return g_top, g_bottom, g_b, n_top, n_bottom, n_left, n_right, acc_tl, acc_bl, acc_tr, acc_br
+
+
+@triton.jit
+def _big_tile_pipelined_matmul_gfx942(a_ptr, b_ptr, c_ptr, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
+                                      stride_am: tl.constexpr, stride_bn: tl.constexpr, stride_cm: tl.constexpr,
+                                      stride_cn: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+                                      BLOCK_K: tl.constexpr, NUM_XCDS: tl.constexpr, XCD_CHUNK: tl.constexpr,
+                                      MFMA_PER_WRITE: tl.constexpr, MFMA_PER_READ: tl.constexpr, WAVES_N: tl.constexpr,
+                                      SPREAD_LOADS: tl.constexpr):
+    """BLOCK_M x BLOCK_N tiles (a 128-row panel above BLOCK_M=128, a 64-row one above 64, else a 32-row one, and a
+    panel for the remaining rows; two column halves) for four waves (2x2, or 1x4 along N with WAVES_N=4), with
+    K-contiguous A and B and one LDS buffer.
+
+    Each K step has two barriers: the first opens the buffer for tile j + 1 while the waves multiply tile j's
+    left column half from registers, the second opens it for reading tile j + 1 back during the right half. Global
+    loads run three tiles ahead in two register sets.
+    """
+    TOP: tl.constexpr = 128 if BLOCK_M > 128 else (64 if BLOCK_M > 64 else 32)
+    BOTTOM: tl.constexpr = BLOCK_M - TOP
+    HALF_N: tl.constexpr = BLOCK_N // 2
+    STEPS: tl.constexpr = K // BLOCK_K
+    tl.static_assert(K % (2 * BLOCK_K) == 0 and STEPS >= 4 and N % BLOCK_N == 0)
+    pid = tl.program_id(0).to(tl.int32)
+    grid_n: tl.constexpr = N // BLOCK_N
+    grid_mn = tl.cdiv(M, BLOCK_M) * grid_n
+    if NUM_XCDS != 1:
+        aligned = (grid_mn // (NUM_XCDS * XCD_CHUNK)) * (NUM_XCDS * XCD_CHUNK)
+        if pid < aligned:
+            xcd = pid % NUM_XCDS
+            local_pid = pid // NUM_XCDS
+            pid = ((local_pid // XCD_CHUNK) * NUM_XCDS * XCD_CHUNK + xcd * XCD_CHUNK + local_pid % XCD_CHUNK)
+    pid_m = pid // grid_n
+    pid_n = pid % grid_n
+
+    mma: tl.constexpr = tlx.amd_mfma_layout(version=3, instr_shape=[16, 16, 16], transposed=True,
+                                            warps_per_cta=[4 // WAVES_N, WAVES_N])
+    dot_a: tl.constexpr = tlx.dot_operand_layout(0, mma, k_width=8)
+    dot_b: tl.constexpr = tlx.dot_operand_layout(1, mma, k_width=8)
+    rows_top = pid_m * BLOCK_M + tl.arange(0, TOP)
+    rows_bottom = pid_m * BLOCK_M + TOP + tl.arange(0, BOTTOM)
+    cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    a_top = (rows_top % M)[:, None] * stride_am + offs_k[None, :]
+    a_bottom = (rows_bottom % M)[:, None] * stride_am + offs_k[None, :]
+    b_offsets = offs_k[:, None] + cols[None, :] * stride_bn
+
+    a_layout: tl.constexpr = tlx.swizzled_shared_layout_encoding(8, 1, 8, [1, 0], [1, 1], [1, 1], [1, 1], [1, 0])
+    b_layout: tl.constexpr = tlx.swizzled_shared_layout_encoding(8, 1, 8, [0, 1], [1, 1], [1, 1], [1, 1], [1, 0])
+    dtype = tlx.dtype_of(a_ptr)
+    top_buf = tlx.local_alloc((TOP, BLOCK_K), dtype, 1, layout=a_layout)[0]
+    bottom_buf = tlx.local_alloc((BOTTOM, BLOCK_K), dtype, 1, layout=a_layout)[0]
+    b_buf = tlx.local_alloc((BLOCK_K, BLOCK_N), dtype, 1, layout=b_layout)[0]
+    acc_tl = tlx.require_layout(tl.zeros((TOP, HALF_N), tl.float32), mma, pin=True)
+    acc_bl = tlx.require_layout(tl.zeros((BOTTOM, HALF_N), tl.float32), mma, pin=True)
+    acc_tr = tlx.require_layout(tl.zeros((TOP, HALF_N), tl.float32), mma, pin=True)
+    acc_br = tlx.require_layout(tl.zeros((BOTTOM, HALF_N), tl.float32), mma, pin=True)
+
+    g_top, g_bottom, g_b = _pipeline_global_loads_gfx942(a_ptr, b_ptr, a_top, a_bottom, b_offsets, 0)
+    _pipeline_local_store_gfx942(top_buf, bottom_buf, b_buf, g_top, g_bottom, g_b)
+    even_top, even_bottom, even_b = _pipeline_global_loads_gfx942(a_ptr, b_ptr, a_top, a_bottom, b_offsets, BLOCK_K)
+    odd_top, odd_bottom, odd_b = _pipeline_global_loads_gfx942(a_ptr, b_ptr, a_top, a_bottom, b_offsets, 2 * BLOCK_K)
+    top, bottom, left, right = _big_tile_local_load_gfx942(top_buf, bottom_buf, b_buf, dot_a, dot_b, BLOCK_K, HALF_N)
+    k = 3 * BLOCK_K
+    for _ in tl.range(0, STEPS - 2, 2, num_stages=1):
+        # The last iteration loads tiles past K (k wraps) instead of branching; those registers go unused.
+        even_top, even_bottom, even_b, n_top, n_bottom, n_left, n_right, acc_tl, acc_bl, acc_tr, acc_br = (
+            _big_tile_step_gfx942(top_buf, bottom_buf, b_buf, even_top, even_bottom, even_b, top, bottom, left, right,
+                                  acc_tl, acc_bl, acc_tr, acc_br, a_ptr, b_ptr, a_top, a_bottom, b_offsets, k % K,
+                                  dot_a, dot_b, BLOCK_M, BLOCK_N, BLOCK_K, MFMA_PER_WRITE, MFMA_PER_READ, WAVES_N,
+                                  SPREAD_LOADS))
+        k += BLOCK_K
+        odd_top, odd_bottom, odd_b, top, bottom, left, right, acc_tl, acc_bl, acc_tr, acc_br = _big_tile_step_gfx942(
+            top_buf, bottom_buf, b_buf, odd_top, odd_bottom, odd_b, n_top, n_bottom, n_left, n_right, acc_tl, acc_bl,
+            acc_tr, acc_br, a_ptr, b_ptr, a_top, a_bottom, b_offsets, k % K, dot_a, dot_b, BLOCK_M, BLOCK_N, BLOCK_K,
+            MFMA_PER_WRITE, MFMA_PER_READ, WAVES_N, SPREAD_LOADS)
+        k += BLOCK_K
+    _pipeline_local_store_gfx942(top_buf, bottom_buf, b_buf, even_top, even_bottom, even_b)
+    acc_tl = tl.dot(top, left, acc_tl)
+    acc_bl = tl.dot(bottom, left, acc_bl)
+    n_top, n_bottom, n_left, n_right = _big_tile_local_load_gfx942(top_buf, bottom_buf, b_buf, dot_a, dot_b, BLOCK_K,
+                                                                   HALF_N)
+    acc_tr = tl.dot(n_top, n_right, tl.dot(top, right, acc_tr))
+    acc_br = tl.dot(n_bottom, n_right, tl.dot(bottom, right, acc_br))
+    acc_tl = tl.dot(n_top, n_left, acc_tl)
+    acc_bl = tl.dot(n_bottom, n_left, acc_bl)
+
+    out_ty = c_ptr.dtype.element_ty
+    left_cols = pid_n * BLOCK_N + tl.arange(0, HALF_N)
+    top_ptrs = c_ptr + rows_top[:, None] * stride_cm + left_cols[None, :] * stride_cn
+    bottom_ptrs = c_ptr + rows_bottom[:, None] * stride_cm + left_cols[None, :] * stride_cn
+    tl.store(top_ptrs, acc_tl.to(out_ty), mask=rows_top[:, None] < M)
+    tl.store(bottom_ptrs, acc_bl.to(out_ty), mask=rows_bottom[:, None] < M)
+    tl.store(top_ptrs + HALF_N * stride_cn, acc_tr.to(out_ty), mask=rows_top[:, None] < M)
+    tl.store(bottom_ptrs + HALF_N * stride_cn, acc_br.to(out_ty), mask=rows_bottom[:, None] < M)
 
 
 @triton.jit
@@ -1084,9 +1243,20 @@ def matmul_kernel_gfx942(
     SPLIT_ORDER_CHUNK: tl.constexpr = 1,
     LAUNCH_XCD_CHUNK: tl.constexpr = 0,
     USE_STREAMING_BF16_STORES: tl.constexpr = False,
+    USE_BIG_TILE_PIPELINE: tl.constexpr = False,
+    MFMA_PER_WRITE: tl.constexpr = 2,
+    MFMA_PER_READ: tl.constexpr = 3,
+    WAVES_N: tl.constexpr = 2,
+    SPREAD_LOADS: tl.constexpr = False,
 ):
     """Dispatch one autotune candidate to its selected GEMM implementation."""
-    if SPLIT_K > 1:
+    if USE_BIG_TILE_PIPELINE:
+        tl.static_assert((BLOCK_K == 64 or BLOCK_K == 128) and BLOCK_M > 32)
+        tl.static_assert(stride_ak == 1 and stride_bk == 1 and not ADD_BIAS)
+        _big_tile_pipelined_matmul_gfx942(a_ptr, b_ptr, c_ptr, M, N, K, stride_am, stride_bn, stride_cm, stride_cn,
+                                          BLOCK_M, BLOCK_N, BLOCK_K, NUM_XCDS, XCD_CHUNK, MFMA_PER_WRITE, MFMA_PER_READ,
+                                          WAVES_N, SPREAD_LOADS)
+    elif SPLIT_K > 1:
         _global_split_matmul_kernel_gfx942(
             a_ptr,
             b_ptr,
@@ -1648,6 +1818,9 @@ def _candidate_configs(shape, enable_local_split_u=False, enable_global_split_k=
                 num_warps=8,
                 num_stages=2,
             ))
+    measured = _bf16_ffn_down_config(*shape)
+    if measured is not None:
+        configs.append(measured)
     if enable_local_split_u:
         configs.append(_local_split_u_config(_FULL_LOCAL_SPLIT_U_PLANS[shape]))
     if enable_global_split_k and _global_split_k_shape(*shape):
@@ -1773,6 +1946,66 @@ def _bf16_split_k_config(M, N, K):
     return _config(128, 128, 128, 4, 4, split_k=_BF16_SPLIT_K_SHAPES[M, N, K])
 
 
+# Measured MI300X winners for BF16 x[M, 4096] @ W[1024, 4096].T, which the fill planner's rate
+# table (no BK=128, kpack=2 or panel tiles) mispredicts. Each band ends at the largest M whose grid
+# still fits one wave of 304 CUs times the tile's workgroups per CU. Above M=14592 the planner matches.
+_BF16_FFN_DOWN_TILES = (
+    (1216, (64, 64, 128, 1, 4), {"kpack": 2},
+     {"USE_BIG_TILE_PIPELINE": True, "XCD_CHUNK": 4, "MFMA_PER_WRITE": 1, "MFMA_PER_READ": 1, "SPREAD_LOADS": True}),
+    (1824, (96, 64, 128, 1, 4), {"kpack": 2},
+     {"USE_BIG_TILE_PIPELINE": True, "XCD_CHUNK": 4, "MFMA_PER_WRITE": 1, "MFMA_PER_READ": 2, "SPREAD_LOADS": True}),
+    (2432, (64, 128, 128, 1, 4), {"kpack": 2},
+     {"USE_BIG_TILE_PIPELINE": True, "XCD_CHUNK": 4, "MFMA_PER_WRITE": 1, "MFMA_PER_READ": 2, "SPREAD_LOADS": True}),
+    (3040, (80, 128, 128, 1, 4), {"kpack": 2}, {
+        "USE_BIG_TILE_PIPELINE": True, "XCD_CHUNK": 4, "MFMA_PER_WRITE": 1, "MFMA_PER_READ": 2, "WAVES_N": 4,
+        "SPREAD_LOADS": True
+    }),
+    (3648, (96, 128, 128, 1, 4), {"kpack": 2}, {
+        "USE_BIG_TILE_PIPELINE": True, "XCD_CHUNK": 4, "MFMA_PER_WRITE": 1, "MFMA_PER_READ": 2, "WAVES_N": 4,
+        "SPREAD_LOADS": True
+    }),
+    (4864, (128, 128, 128, 1, 4), {"kpack": 2},
+     {"USE_BIG_TILE_PIPELINE": True, "XCD_CHUNK": 4, "MFMA_PER_WRITE": 2, "MFMA_PER_READ": 2, "SPREAD_LOADS": True}),
+    (6080, (160, 128, 64, 1, 4), {"kpack": 2},
+     {"USE_BIG_TILE_PIPELINE": True, "XCD_CHUNK": 4, "MFMA_PER_WRITE": 3, "MFMA_PER_READ": 2}),
+    (7296, (192, 128, 64, 1, 4), {"kpack": 2},
+     {"USE_BIG_TILE_PIPELINE": True, "XCD_CHUNK": 4, "MFMA_PER_WRITE": 3, "MFMA_PER_READ": 2}),
+    (8192, (128, 128, 64, 1, 4), {"kpack": 2}, {}),
+    (9728, (128, 256, 64, 1, 4), {"kpack": 2},
+     {"USE_BIG_TILE_PIPELINE": True, "XCD_CHUNK": 4, "MFMA_PER_WRITE": 4, "MFMA_PER_READ": 2}),
+    (12160, (160, 256, 64, 1, 4), {"kpack": 2},
+     {"USE_BIG_TILE_PIPELINE": True, "XCD_CHUNK": 4, "MFMA_PER_WRITE": 4, "MFMA_PER_READ": 2}),
+    (14592, (192, 256, 64, 1, 4), {"kpack": 2},
+     {"USE_BIG_TILE_PIPELINE": True, "XCD_CHUNK": 4, "MFMA_PER_WRITE": 4, "MFMA_PER_READ": 2}),
+)
+
+
+def _bf16_ffn_down_config(M, N, K):
+    if (N, K) != (1024, 4096) or M < 1024:
+        return None
+    for max_m, tile, extra, options in _BF16_FFN_DOWN_TILES:
+        if M <= max_m:
+            config = _config(*tile, **extra)
+            config.kwargs.update(options)
+            return config
+    return None
+
+
+# Above M=14592 the 192x256 tiles need a second wave. Up to M=15616 they still take the first 14592 rows in one
+# wave, and split-K 64x64 tiles take the rest.
+_BF16_FFN_DOWN_ONE_WAVE_M = 14592
+_BF16_FFN_DOWN_TAIL_MAX_M = 15616
+
+
+def _launch_bf16_ffn_down_tail_split(a, b, out):
+    main_m = _BF16_FFN_DOWN_ONE_WAVE_M
+    N, K = b.shape[1], a.shape[1]
+    _launch_global_split_k_config(a[:main_m], b, None, out[:main_m], None, _bf16_ffn_down_config(main_m, N, K))
+    tail = _config(64, 64, 128, 1, 4, kpack=2, split_k=4)
+    workspace = torch.empty((4 * (a.shape[0] - main_m), N), device=a.device, dtype=torch.float32)
+    _launch_global_split_k_config(a[main_m:], b, None, out[main_m:], workspace, tail)
+
+
 # Occupancy-aware mm planner for grids the shape rules underfill. Rates are
 # fitted from measured MI300X sweeps: tile-K elements per second for one full
 # wave of 304 CUs, relative to 256x256x64. Split-K slices keep the unstaged
@@ -1802,10 +2035,16 @@ _FILL_SPLIT_RATES = {
 _FILL_SPLITS = (2, 3, 4, 6, 8, 12, 16)
 
 
-def _fill_plan(M, N, K, allow_split):
-    """Return the config with the least wave-quantized time, or None outside its regime."""
+def _host_cdiv(x, y):
+    # triton.cdiv is a constexpr_function: each host call goes through its argument unwrapping.
+    return -(-x // y)
+
+
+# Cache the plain decision; callers get a fresh Config because some mutate its kwargs.
+@functools.lru_cache(maxsize=4096)
+def _fill_choice(M, N, K, allow_split):
     cus = 304
-    if M < 32 or not (triton.cdiv(M, 128) * triton.cdiv(N, 128) < 4 * cus or (N <= 256 and M <= 65536)):
+    if M < 32 or not (_host_cdiv(M, 128) * _host_cdiv(N, 128) < 4 * cus or (N <= 256 and M <= 65536)):
         return None
     if K % 8:
         # Odd-K split slices lose the unaligned vector loads; deep odd-K
@@ -1816,46 +2055,56 @@ def _fill_plan(M, N, K, allow_split):
     # Deep reductions over fewer than 0.65 waves of 256x128 tiles: stream-K
     # spreads the K iterations evenly over every CU. Measured 1.1-1.5x where
     # each CU gets at least 100 K steps; below that the fixup cost competes.
-    sk_tiles = triton.cdiv(M, 256) * triton.cdiv(N, 128)
+    sk_tiles = _host_cdiv(M, 256) * _host_cdiv(N, 128)
     if allow_split and K % 64 == 0 and sk_tiles <= 192 and sk_tiles * (K // 64) >= 100 * cus:
-        config = _config(256, 128, 64, 8, 8)
-        config.kwargs["STREAM_K"] = True
-        return config
+        return "stream_k"
 
     def slots(tile):
         # Tiles of at most 8192 outputs fit two workgroups per CU.
         return 2 if tile[0] * tile[1] <= 8192 else 1
 
     def wave_time(tile, tiles, k, rates=_FILL_TILE_RATES):
-        return (triton.cdiv(tiles, cus * slots(tile)) * tile[0] * tile[1] * triton.cdiv(k, tile[2]) * tile[2] /
+        return (_host_cdiv(tiles, cus * slots(tile)) * tile[0] * tile[1] * _host_cdiv(k, tile[2]) * tile[2] /
                 (rates[tile] * _FILL_WAVE_RATE))
 
     best, best_split, best_time = None, 1, float("inf")
     for tile in _FILL_TILE_RATES:
         if tile[0] > 2 * M or tile[1] > 2 * max(N, 32):
             continue
-        t = wave_time(tile, triton.cdiv(M, tile[0]) * triton.cdiv(N, tile[1]), K)
+        t = wave_time(tile, _host_cdiv(M, tile[0]) * _host_cdiv(N, tile[1]), K)
         if t < best_time:
             best, best_split, best_time = tile, 1, t
     for tile in _FILL_SPLIT_RATES if allow_split else ():
-        tiles = triton.cdiv(M, tile[0]) * triton.cdiv(N, tile[1])
+        tiles = _host_cdiv(M, tile[0]) * _host_cdiv(N, tile[1])
         if tile[0] > 2 * M or tile[1] > 2 * max(N, 32) or tiles >= 2 * cus:
             continue
         for split in _FILL_SPLITS:
-            k_blocks = triton.cdiv(K, tile[2])
+            k_blocks = _host_cdiv(K, tile[2])
             if k_blocks // split < 3:
                 continue
             # Equal slices run the plain-load loop at the direct rate. fp32
             # partials are written once and read back once by the reducer.
             uniform = K % tile[2] == 0 and k_blocks % split == 0
             t = (wave_time(tile, tiles * split,
-                           triton.cdiv(k_blocks, split) * tile[2], _FILL_TILE_RATES if uniform else _FILL_SPLIT_RATES) +
+                           _host_cdiv(k_blocks, split) * tile[2], _FILL_TILE_RATES if uniform else _FILL_SPLIT_RATES) +
                  (split + 1) * M * N * 4 / 3e12 + 6e-6)
             if t < best_time:
                 best, best_split, best_time = tile, split, t
+    return best, best_split
+
+
+def _fill_plan(M, N, K, allow_split):
+    """Return the config with the least wave-quantized time, or None outside its regime."""
+    choice = _fill_choice(M, N, K, allow_split)
+    if choice is None:
+        return None
+    if choice == "stream_k":
+        config = _config(256, 128, 64, 8, 8)
+        config.kwargs["STREAM_K"] = True
+        return config
+    tile, split = choice
     # Row-major tile order measured at least as fast as GROUP_M swizzling on these small grids.
-    group_m = 8 if best_split > 1 else 1
-    return _config(best[0], best[1], best[2], group_m, best[3], split_k=best_split)
+    return _config(tile[0], tile[1], tile[2], 8 if split > 1 else 1, tile[3], split_k=split)
 
 
 def _precheck_global_split_k(a, b, bias, out):
@@ -1893,6 +2142,17 @@ def _launch_streamk(a, b, bias, out, config):
     return out
 
 
+@triton.jit
+def _flat_reduce_k_kernel_gfx942(workspace_ptr, c_ptr, NUMEL: tl.constexpr, SPLIT_K: tl.constexpr, BLOCK: tl.constexpr):
+    """Sum the split-K planes of a contiguous output in split order, as `_reduce_k_kernel` does, in flat blocks."""
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < NUMEL
+    acc = tl.load(workspace_ptr + offs, mask=mask)
+    for split in tl.static_range(1, SPLIT_K):
+        acc += tl.load(workspace_ptr + split * NUMEL + offs, mask=mask)
+    tl.store(c_ptr + offs, acc.to(c_ptr.dtype.element_ty), mask=mask)
+
+
 def _launch_global_split_k_config(a, b, bias, out, workspace, config):
     M, K = a.shape
     N = b.shape[1]
@@ -1924,7 +2184,10 @@ def _launch_global_split_k_config(a, b, bias, out, workspace, config):
         matrix_instr_nonkdim=16,
         **meta,
     )
-    if split_k > 1:
+    if split_k > 1 and bias is None and out.is_contiguous():
+        _flat_reduce_k_kernel_gfx942[(triton.cdiv(M * N, 8192), )](workspace, out, M * N, SPLIT_K=split_k, BLOCK=8192,
+                                                                   num_warps=8)
+    elif split_k > 1:
         # Both launches use the current stream: all producers finish before
         # the reducer reads. Every valid workspace element is overwritten
         # each call; no zeroing or atomics, and bias/cast happen exactly once.
@@ -1981,6 +2244,10 @@ def _launch_global_split_k(a, b, bias, out, space):
     return _launch_global_split_k_config(a, b, bias, out, workspace, config)
 
 
+def _grid_programs(M, N, meta):
+    return _host_cdiv(M, meta["BLOCK_M"]) * _host_cdiv(N, meta["BLOCK_N"])
+
+
 def _gemm(a, b, bias=None, *, out=None, space="heuristic", invariance=None):
     """Direct-load GEMM with measured LocalSplitU fast paths.
 
@@ -2011,10 +2278,20 @@ def _gemm(a, b, bias=None, *, out=None, space="heuristic", invariance=None):
     if (fixed is None and space == "heuristic" and bias is None and not _global_split_k_shape(M, N, K)
             and (M, N, K) not in _MEASURED_LOCAL_SPLIT_U_PLANS):
         fill = _fill_plan(M, N, K, allow_split=fixed is None and ENABLE_GLOBAL_SPLIT_K)
-    if fill is not None and not (a.dtype in (torch.float16, torch.bfloat16) and a.stride(1) == 1 and b.stride(0) == 1
-                                 and not _needs_i64_offsets(a) and not _needs_i64_offsets(b)
-                                 and not _needs_i64_offsets(out)):
-        fill = None
+    use_i64 = None
+    if fill is not None:
+        use_i64 = (_needs_i64_offsets(a), _needs_i64_offsets(b), _needs_i64_offsets(out))
+        if not (a.dtype in (torch.float16, torch.bfloat16) and a.stride(1) == 1 and b.stride(0) == 1
+                and not any(use_i64)):
+            fill = None
+    if fill is not None and a.dtype == torch.bfloat16:
+        measured = _bf16_ffn_down_config(M, N, K)
+        if measured is not None:
+            fill = measured
+        elif ((N, K) == (1024, 4096) and _BF16_FFN_DOWN_ONE_WAVE_M < M <= _BF16_FFN_DOWN_TAIL_MAX_M
+              and ENABLE_GLOBAL_SPLIT_K and out.is_contiguous()):
+            _launch_bf16_ffn_down_tail_split(a, b, out)
+            return out
     if fill is not None and fill.kwargs.get("SPLIT_K", 1) > 1 and not out.is_contiguous():
         fill = _fill_plan(M, N, K, allow_split=False)
     if fill is not None and fill.kwargs.get("STREAM_K", False):
@@ -2026,9 +2303,7 @@ def _gemm(a, b, bias=None, *, out=None, space="heuristic", invariance=None):
         launch_meta = dict(fill.kwargs, num_warps=fill.num_warps, num_stages=fill.num_stages)
 
     def grid(meta):
-        if meta.get("USE_LOCAL_SPLIT_U", False):
-            return (triton.cdiv(M, meta["BLOCK_M"]) * triton.cdiv(N, meta["BLOCK_N"]), )
-        return (triton.cdiv(M, meta["BLOCK_M"]) * triton.cdiv(N, meta["BLOCK_N"]), )
+        return (_grid_programs(M, N, meta), )
 
     shape = (M, N, K) if space in ("heuristic", "full") else None
     kernel = _tuned(space, shape, space == "full" and enable_local_split_u, fixed)
@@ -2053,9 +2328,13 @@ def _gemm(a, b, bias=None, *, out=None, space="heuristic", invariance=None):
             launch_meta["num_stages"] = config.num_stages
 
     launch_kernel = matmul_kernel_gfx942 if launch_meta else kernel
+    # A callable grid makes the launcher bind every argument first; a fixed config needs none.
+    launcher = launch_kernel[(_grid_programs(M, N, launch_meta), ) if launch_meta else grid]
+    if use_i64 is None:
+        use_i64 = (_needs_i64_offsets(a), _needs_i64_offsets(b), _needs_i64_offsets(out))
 
     bias_ptr = bias if bias is not None else out
-    launch_kernel[grid](
+    launcher(
         a,
         b,
         bias_ptr,
@@ -2072,9 +2351,9 @@ def _gemm(a, b, bias=None, *, out=None, space="heuristic", invariance=None):
         out.stride(0),
         out.stride(1),
         ADD_BIAS=bias is not None,
-        USE_I64_A_OFFSETS=_needs_i64_offsets(a),
-        USE_I64_B_OFFSETS=_needs_i64_offsets(b),
-        USE_I64_C_OFFSETS=_needs_i64_offsets(out),
+        USE_I64_A_OFFSETS=use_i64[0],
+        USE_I64_B_OFFSETS=use_i64[1],
+        USE_I64_C_OFFSETS=use_i64[2],
         matrix_instr_nonkdim=16,
         **launch_meta,
     )

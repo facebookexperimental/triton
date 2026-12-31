@@ -43,6 +43,51 @@ def test_planner_uses_stream_k_only_without_invariance():
     assert not gfx942._fill_plan(2032, 2560, 18688, allow_split=False).kwargs.get("STREAM_K")
 
 
+def test_planner_returns_independent_configs():
+    from triton.tlx.ops.kernels.mm import gfx942
+
+    first = gfx942._fill_plan(1120, 1024, 4096, allow_split=True)
+    first.kwargs["PACKED_K_LOADS"] = True
+    assert "PACKED_K_LOADS" not in gfx942._fill_plan(1120, 1024, 4096, allow_split=True).kwargs
+
+
+# Band edges and interior sizes of the pipelined FFN-down bands.
+_PIPELINED_BAND_MS = [
+    1024, 1216, 1217, 1824, 1825, 2432, 2433, 3040, 3041, 3648, 3649, 4864, 4865, 6080, 7296, 8193, 9728, 9729, 11250,
+    12161, 14592
+]
+
+
+@pytest.mark.parametrize("m", _PIPELINED_BAND_MS)
+def test_pipelined_bands_match_reference(m):
+    import triton.tlx.ops as ops
+    from triton.tlx.ops.kernels.mm import gfx942
+
+    n, k = 1024, 4096
+    kwargs = gfx942._bf16_ffn_down_config(m, n, k).kwargs
+    assert kwargs.get("USE_BIG_TILE_PIPELINE")
+    torch.manual_seed(m)
+    a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
+    b = (torch.randn((n, k), device="cuda", dtype=torch.bfloat16) / k**0.5).t()
+    torch.testing.assert_close(ops.mm(a, b), torch.mm(a, b), atol=0.05, rtol=0.05)
+
+
+@pytest.mark.parametrize("m", [14593, 15000, 15616])
+def test_ffn_down_tail_split_matches_reference(m, monkeypatch):
+    import triton.tlx.ops as ops
+    from triton.tlx.ops.kernels.mm import gfx942
+
+    calls = []
+    launch = gfx942._launch_bf16_ffn_down_tail_split
+    monkeypatch.setattr(gfx942, "_launch_bf16_ffn_down_tail_split", lambda *args: calls.append(m) or launch(*args))
+    n, k = 1024, 4096
+    torch.manual_seed(m)
+    a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
+    b = (torch.randn((n, k), device="cuda", dtype=torch.bfloat16) / k**0.5).t()
+    torch.testing.assert_close(ops.mm(a, b), torch.mm(a, b), atol=0.05, rtol=0.05)
+    assert calls == [m]
+
+
 @pytest.mark.parametrize("m", [4178, 4942])
 @pytest.mark.parametrize("n", [256, 512, 1280, 2560])
 def test_deep_k_batch_boundaries(m, n):
