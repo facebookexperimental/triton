@@ -43,6 +43,9 @@ def test_table_plans_are_launchable():
             assert plan.BM >= max_m and plan.BM % (16 * plan.WM) == 0 and plan.BN % (16 * plan.WN) == 0
             assert K % (plan.SK * plan.BK) == 0
             assert plan.VEC in (0, 1, 8)
+            assert not plan.FUSED or (plan.ADV and plan.WM * plan.WN >= 2)
+            assert triton.cdiv(N, plan.BN) % plan.CLUSTER == 0
+            assert plan.CLUSTER == 1 or plan.FUSED
     for (N, K), rows in gfx1250._SUBTILED_TABLE.items():
         for max_m, plan in rows:
             if plan is not None:
@@ -55,7 +58,8 @@ def _variants(plan):
     gfx1250 = _gfx1250()
     if isinstance(plan, gfx1250._SubtiledPlan):
         return [plan]
-    return [plan, plan._replace(ADV=0)]
+    single = plan._replace(FUSED=0, CLUSTER=1, CB=0)
+    return [plan, single, single._replace(ADV=0)]
 
 
 @pytest.mark.parametrize("M", [1, 5, 16, 33, 64])

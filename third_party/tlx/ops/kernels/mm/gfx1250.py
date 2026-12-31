@@ -6,6 +6,7 @@ At these widths the GEMM streams the weight once and is bound by that read, so t
   K blocks in flight while one is consumed by WMMA on a fixed warp grid. Weight loads are streaming (``.cs``).
 - ``ADV``: each program clamps its x and weight descriptors once at its own corner and advances them by ``BK`` per
   refill, instead of clamping a descriptor from the operand base for every load.
+- ``CLUSTER > 1``: the programs of a cluster share the x tile through one multicast fused TDM load (``FUSED``).
 - Split-K is reduced in the same launch: every split writes its FP32 partial, bumps the tile's counter, and the last
   split to arrive sums the partials in split order and stores the tile, so the result does not depend on arrival
   order. The counters reset themselves, so one zeroed array per device and stream serves every launch.
@@ -45,6 +46,9 @@ class _Plan(NamedTuple):
     WN: int
     PADK: int  # LDS row padding, elements
     ADV: int  # descriptors clamped once per program, then advanced by BK
+    FUSED: int  # x and weight in one fused TDM load (needs ADV)
+    CLUSTER: int
+    CB: int  # cluster barrier before each refill
     VEC: int
     UNROLL: int  # fully unrolled K loop
     WPE: int  # waves_per_eu, 0 = compiler default
@@ -59,60 +63,60 @@ def _c(m, *fields):
 # (N, K) -> ((largest M, plan), ...), measured with cold weights under CUDA graph replay.
 _TABLE = {
     (2304, 8192): (
-        _c(1, 16, 32, 512, 1, 5, 1, 2, 8, 1, 8, 1, 1, 1, ''),
-        _c(4, 16, 32, 512, 1, 5, 1, 2, 8, 1, 8, 1, 2, 1, ''),
-        _c(8, 16, 32, 512, 1, 5, 1, 2, 0, 0, 8, 0, 2, 1, ''),
-        _c(16, 16, 32, 512, 1, 5, 1, 2, 8, 0, 8, 0, 0, 1, ''),
-        _c(32, 32, 32, 512, 1, 4, 2, 1, 0, 1, 8, 0, 1, 1, ''),
-        _c(64, 64, 64, 256, 2, 4, 2, 2, 0, 0, 1, 1, 0, 1, ''),
+        _c(1, 16, 32, 512, 1, 5, 1, 2, 8, 1, 0, 1, 0, 8, 1, 1, 1, ''),
+        _c(4, 16, 32, 512, 1, 5, 1, 2, 8, 1, 0, 1, 0, 8, 1, 2, 1, ''),
+        _c(8, 16, 32, 512, 1, 5, 1, 2, 0, 0, 0, 1, 0, 8, 0, 2, 1, ''),
+        _c(16, 16, 32, 512, 1, 5, 1, 2, 8, 0, 0, 1, 0, 8, 0, 0, 1, ''),
+        _c(32, 32, 32, 512, 1, 4, 2, 1, 0, 1, 1, 4, 0, 1, 0, 2, 1, ''),
+        _c(64, 64, 64, 256, 2, 4, 2, 2, 0, 1, 1, 4, 0, 8, 1, 0, 1, ''),
     ),
     (8192, 1024): (
-        _c(1, 16, 32, 128, 1, 8, 1, 2, 8, 0, 8, 0, 2, 0, ''),
-        _c(4, 16, 32, 256, 1, 4, 1, 2, 8, 0, 1, 0, 2, 0, ''),
-        _c(8, 16, 32, 256, 1, 4, 1, 2, 8, 0, 1, 1, 0, 1, ''),
-        _c(16, 16, 32, 256, 1, 4, 1, 2, 0, 0, 8, 0, 0, 0, ''),
-        _c(32, 32, 64, 128, 1, 6, 1, 2, 8, 0, 8, 0, 1, 1, ''),
-        _c(64, 64, 64, 128, 1, 4, 2, 1, 8, 0, 8, 0, 0, 1, ''),
+        _c(1, 16, 32, 128, 1, 8, 1, 2, 8, 0, 0, 1, 0, 8, 0, 2, 0, ''),
+        _c(4, 16, 32, 256, 1, 4, 1, 2, 8, 0, 0, 1, 0, 1, 0, 2, 0, ''),
+        _c(8, 16, 32, 256, 1, 4, 1, 2, 8, 0, 0, 1, 0, 1, 1, 0, 1, ''),
+        _c(16, 16, 32, 256, 1, 4, 1, 2, 0, 0, 0, 1, 0, 8, 0, 0, 0, ''),
+        _c(32, 32, 32, 128, 1, 6, 1, 2, 0, 1, 1, 4, 0, 8, 0, 0, 1, ''),
+        _c(64, 64, 64, 128, 1, 4, 1, 2, 0, 1, 1, 4, 1, 8, 0, 0, 1, ''),
     ),
     (4608, 8192): (
-        _c(1, 16, 16, 256, 1, 6, 1, 1, 8, 0, 1, 0, 2, 0, ''),
-        _c(4, 16, 32, 256, 1, 5, 1, 1, 0, 0, 8, 0, 1, 1, ''),
-        _c(8, 16, 64, 256, 1, 6, 1, 4, 0, 1, 8, 0, 1, 0, 'max-ilp'),
-        _c(16, 16, 64, 256, 1, 6, 1, 4, 8, 1, 1, 0, 0, 0, 'max-ilp'),
-        _c(32, 32, 64, 256, 1, 5, 1, 2, 0, 1, 1, 1, 1, 1, ''),
-        _c(64, 64, 64, 256, 1, 4, 2, 2, 0, 1, 0, 1, 2, 1, 'max-ilp'),
+        _c(1, 16, 16, 256, 1, 6, 1, 1, 8, 0, 0, 1, 0, 1, 0, 2, 0, ''),
+        _c(4, 16, 32, 256, 1, 5, 1, 1, 0, 0, 0, 1, 0, 8, 0, 1, 1, ''),
+        _c(8, 16, 64, 256, 1, 6, 1, 4, 0, 1, 1, 4, 0, 8, 0, 0, 0, 'max-ilp'),
+        _c(16, 16, 64, 256, 1, 6, 1, 4, 8, 1, 1, 4, 0, 1, 0, 0, 0, 'max-ilp'),
+        _c(32, 32, 64, 256, 1, 5, 1, 4, 0, 1, 1, 4, 0, 8, 1, 2, 1, ''),
+        _c(64, 64, 64, 256, 1, 4, 2, 2, 0, 1, 1, 4, 0, 0, 1, 0, 1, 'max-ilp'),
     ),
     (8192, 4096): (
-        _c(1, 16, 32, 128, 1, 8, 1, 2, 8, 0, 1, 0, 2, 0, ''),
-        _c(4, 16, 32, 128, 1, 8, 1, 2, 8, 0, 8, 0, 0, 0, ''),
-        _c(8, 16, 64, 128, 1, 7, 1, 4, 0, 1, 8, 1, 0, 0, ''),
-        _c(16, 16, 64, 128, 1, 7, 1, 4, 0, 0, 1, 0, 0, 0, ''),
-        _c(32, 32, 128, 128, 1, 6, 1, 4, 0, 1, 1, 1, 2, 1, ''),
-        _c(64, 64, 64, 128, 1, 4, 2, 1, 0, 1, 8, 1, 1, 1, 'max-ilp'),
+        _c(1, 16, 32, 128, 1, 8, 1, 2, 8, 0, 0, 1, 0, 1, 0, 2, 0, ''),
+        _c(4, 16, 32, 128, 1, 8, 1, 2, 8, 0, 0, 1, 0, 8, 0, 0, 0, ''),
+        _c(8, 16, 64, 128, 1, 7, 1, 4, 0, 1, 0, 1, 0, 8, 1, 0, 0, ''),
+        _c(16, 16, 64, 128, 1, 7, 1, 4, 0, 1, 1, 2, 0, 8, 0, 2, 1, ''),
+        _c(32, 32, 128, 128, 1, 6, 1, 4, 8, 1, 1, 4, 0, 1, 1, 0, 1, ''),
+        _c(64, 64, 64, 128, 1, 4, 2, 1, 0, 1, 0, 1, 0, 8, 1, 1, 1, 'max-ilp'),
     ),
     (25256, 8192): (
-        _c(1, 16, 32, 128, 1, 2, 1, 1, 8, 0, 8, 1, 0, 1, 'max-ilp'),
-        _c(4, 16, 32, 128, 1, 2, 1, 1, 8, 0, 8, 0, 0, 1, ''),
-        _c(8, 16, 64, 128, 1, 2, 1, 2, 0, 0, 8, 0, 0, 1, ''),
-        _c(16, 16, 64, 128, 1, 2, 1, 2, 0, 0, 0, 0, 0, 0, ''),
-        _c(32, 32, 128, 128, 1, 2, 1, 4, 0, 0, 0, 0, 0, 1, ''),
-        _c(64, 64, 128, 128, 2, 3, 2, 2, 8, 0, 0, 1, 2, 0, ''),
+        _c(1, 16, 32, 128, 1, 2, 1, 1, 8, 0, 0, 1, 0, 8, 1, 0, 1, 'max-ilp'),
+        _c(4, 16, 32, 128, 1, 2, 1, 1, 8, 0, 0, 1, 0, 8, 0, 0, 1, ''),
+        _c(8, 16, 64, 128, 1, 2, 1, 2, 0, 0, 0, 1, 0, 8, 0, 0, 1, ''),
+        _c(16, 16, 64, 128, 1, 2, 1, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, ''),
+        _c(32, 32, 128, 128, 1, 2, 1, 4, 0, 1, 1, 1, 0, 0, 0, 0, 1, ''),
+        _c(64, 64, 128, 128, 2, 3, 2, 2, 8, 1, 1, 2, 1, 0, 1, 2, 0, ''),
     ),
     (512, 8192): (
-        _c(1, 16, 16, 256, 8, 5, 1, 1, 8, 0, 0, 0, 1, 0, ''),
-        _c(4, 16, 16, 128, 16, 5, 1, 1, 0, 0, 0, 1, 2, 0, ''),
-        _c(8, 16, 16, 128, 16, 5, 1, 1, 8, 0, 0, 0, 0, 0, ''),
-        _c(16, 16, 32, 256, 8, 4, 1, 1, 0, 0, 0, 1, 2, 1, ''),
-        _c(32, 32, 32, 128, 8, 6, 1, 1, 0, 0, 0, 0, 0, 1, ''),
-        _c(64, 64, 32, 128, 8, 6, 2, 1, 0, 0, 0, 1, 0, 1, ''),
+        _c(1, 16, 16, 256, 8, 5, 1, 1, 8, 0, 0, 1, 0, 0, 0, 1, 0, ''),
+        _c(4, 16, 16, 128, 16, 5, 1, 1, 0, 0, 0, 1, 0, 0, 1, 2, 0, ''),
+        _c(8, 16, 16, 128, 16, 5, 1, 1, 8, 0, 0, 1, 0, 0, 0, 0, 0, ''),
+        _c(16, 16, 32, 256, 8, 4, 1, 1, 0, 0, 0, 1, 0, 0, 1, 2, 1, ''),
+        _c(32, 32, 32, 128, 8, 6, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 1, ''),
+        _c(64, 64, 32, 128, 8, 6, 2, 1, 0, 1, 1, 4, 1, 0, 1, 2, 1, ''),
     ),
     (1024, 4096): (
-        _c(1, 16, 16, 512, 1, 6, 1, 1, 0, 0, 8, 1, 0, 1, ''),
-        _c(4, 16, 16, 512, 1, 7, 1, 1, 8, 0, 8, 0, 0, 0, ''),
-        _c(8, 16, 16, 128, 8, 5, 1, 1, 8, 0, 0, 0, 2, 0, ''),
-        _c(16, 16, 32, 128, 8, 4, 1, 1, 8, 0, 0, 1, 1, 0, ''),
-        _c(32, 32, 32, 128, 4, 8, 1, 1, 8, 0, 0, 0, 0, 1, ''),
-        _c(64, 64, 32, 128, 8, 4, 4, 1, 0, 0, 0, 0, 0, 0, ''),
+        _c(1, 16, 16, 512, 1, 6, 1, 1, 0, 0, 0, 1, 0, 8, 1, 0, 1, ''),
+        _c(4, 16, 16, 512, 1, 7, 1, 1, 8, 0, 0, 1, 0, 8, 0, 0, 0, ''),
+        _c(8, 16, 16, 128, 8, 5, 1, 1, 8, 0, 0, 1, 0, 0, 0, 2, 0, ''),
+        _c(16, 16, 32, 128, 8, 4, 1, 1, 8, 0, 0, 1, 0, 0, 1, 1, 0, ''),
+        _c(32, 32, 32, 128, 4, 8, 1, 1, 8, 0, 0, 1, 0, 0, 0, 0, 1, ''),
+        _c(64, 64, 32, 128, 8, 4, 4, 1, 8, 1, 1, 4, 1, 0, 0, 0, 0, ''),
     ),
 }
 
@@ -221,14 +225,25 @@ def _subtiled_mm_kernel(X, W, Y, M, stride_xm, stride_wn, stride_ym, N: tl.const
 
 
 @triton.jit
-def _issue(xd, wd, x_view, w_view, k, off_n, ADV: tl.constexpr):
-    if ADV:
-        tlx.async_amd_descriptor_load(xd, x_view, [0, 0])
-        tlx.async_amd_descriptor_load(wd, w_view, [0, 0], cache_modifier=".cs")
-    else:
+def _issue(xd, wd, x_view, w_view, k, off_n, ADV: tl.constexpr, FUSED: tl.constexpr, CLUSTER: tl.constexpr,
+           CB: tl.constexpr, XW: tl.constexpr, WW: tl.constexpr):
+    if not ADV:
         # A descriptor clamped from the operand base for every load.
         tlx.async_amd_descriptor_load(xd, x_view, [0, k], clamp_bounds=True)
         tlx.async_amd_descriptor_load(wd, w_view, [off_n, k], clamp_bounds=True, cache_modifier=".cs")
+    elif FUSED:
+        if CLUSTER > 1 and CB:
+            tlx.cluster_barrier()
+        if CLUSTER > 1:
+            masks = [(1 << CLUSTER) - 1, 0]
+        else:
+            masks = None
+        # One cache modifier per fused load: the x tile is small and stays in L2 either way.
+        tlx.async_amd_descriptor_load_fused([(xd, x_view, XW), (wd, w_view, WW)], cache_modifier=".cs",
+                                            multicast_masks=masks)
+    else:
+        tlx.async_amd_descriptor_load(xd, x_view, [0, 0])
+        tlx.async_amd_descriptor_load(wd, w_view, [0, 0], cache_modifier=".cs")
 
 
 @triton.jit
@@ -250,11 +265,13 @@ def _advance(xd, wd, BK: tl.constexpr, ADV: tl.constexpr):
 
 @triton.jit
 def _step(xd, wd, x_buf, w_buf, kk, k0, off_n, acc, PRE: tl.constexpr, NB: tl.constexpr, BK: tl.constexpr,
-          ADV: tl.constexpr, LAYOUT: tl.constexpr):
+          OPS: tl.constexpr, ADV: tl.constexpr, FUSED: tl.constexpr, CLUSTER: tl.constexpr, CB: tl.constexpr,
+          XW: tl.constexpr, WW: tl.constexpr, LAYOUT: tl.constexpr):
     slot_n = (kk + PRE) % NB
-    _issue(xd, wd, tlx.local_view(x_buf, slot_n), tlx.local_view(w_buf, slot_n), k0 + (kk + PRE) * BK, off_n, ADV)
+    _issue(xd, wd, tlx.local_view(x_buf, slot_n), tlx.local_view(w_buf, slot_n), k0 + (kk + PRE) * BK, off_n, ADV,
+           FUSED, CLUSTER, CB, XW, WW)
     xd, wd = _advance(xd, wd, BK, ADV)
-    tlx.async_amd_descriptor_wait(2 * PRE)
+    tlx.async_amd_descriptor_wait(OPS * PRE)
     acc = _mma(x_buf, w_buf, kk % NB, acc, LAYOUT)
     tlx.workgroup_barrier()
     return xd, wd, acc
@@ -264,12 +281,15 @@ def _step(xd, wd, x_buf, w_buf, kk, k0, off_n, acc, PRE: tl.constexpr, NB: tl.co
 def _decode_mm_kernel(X, W, Y, P, CNT, M, stride_xm, stride_wn, stride_ym, N: tl.constexpr, K: tl.constexpr,
                       BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, SK: tl.constexpr, NB: tl.constexpr,
                       LAYOUT: tl.constexpr, PADK: tl.constexpr, X_SMEM: tl.constexpr, W_SMEM: tl.constexpr,
-                      ADV: tl.constexpr, VEC: tl.constexpr, UNROLL: tl.constexpr):
+                      ADV: tl.constexpr, FUSED: tl.constexpr, CLUSTER: tl.constexpr,
+                      CB: tl.constexpr, XW: tl.constexpr, WW: tl.constexpr, VEC: tl.constexpr,
+                      UNROLL: tl.constexpr):
     pid_n = tl.program_id(0)
     pid_k = tl.program_id(1)
     off_n = pid_n * BN
     KS: tl.constexpr = K // SK
     ITERS: tl.constexpr = KS // BK
+    OPS: tl.constexpr = 1 if FUSED else 2
     dtype: tl.constexpr = X.dtype.element_ty
 
     x_desc = tl.make_tensor_descriptor(X, shape=[M, K], strides=[stride_xm, tl.constexpr(1)], block_shape=[BM, BK])
@@ -291,19 +311,22 @@ def _decode_mm_kernel(X, W, Y, P, CNT, M, stride_xm, stride_wn, stride_ym, N: tl
 
     PRE: tl.constexpr = NB - 1 if NB - 1 <= ITERS else ITERS
     for i in tl.static_range(PRE):
-        _issue(xd, wd, tlx.local_view(x_buf, i), tlx.local_view(w_buf, i), k0 + i * BK, off_n, ADV)
+        _issue(xd, wd, tlx.local_view(x_buf, i), tlx.local_view(w_buf, i), k0 + i * BK, off_n, ADV, FUSED, CLUSTER,
+               CB, XW, WW)
         xd, wd = _advance(xd, wd, BK, ADV)
 
     acc = tlx.require_layout(tl.zeros([BM, BN], dtype=tl.float32), LAYOUT)
     STEADY: tl.constexpr = ITERS - PRE
     if UNROLL:
         for kk in tl.static_range(STEADY):
-            xd, wd, acc = _step(xd, wd, x_buf, w_buf, kk, k0, off_n, acc, PRE, NB, BK, ADV, LAYOUT)
+            xd, wd, acc = _step(xd, wd, x_buf, w_buf, kk, k0, off_n, acc, PRE, NB, BK, OPS, ADV, FUSED, CLUSTER, CB,
+                                XW, WW, LAYOUT)
     else:
         for kk in range(STEADY):
-            xd, wd, acc = _step(xd, wd, x_buf, w_buf, kk, k0, off_n, acc, PRE, NB, BK, ADV, LAYOUT)
+            xd, wd, acc = _step(xd, wd, x_buf, w_buf, kk, k0, off_n, acc, PRE, NB, BK, OPS, ADV, FUSED, CLUSTER, CB,
+                                XW, WW, LAYOUT)
     for t in tl.static_range(PRE):
-        tlx.async_amd_descriptor_wait(2 * (PRE - 1 - t))
+        tlx.async_amd_descriptor_wait(OPS * (PRE - 1 - t))
         acc = _mma(x_buf, w_buf, (STEADY + t) % NB, acc, LAYOUT)
 
     out_ty: tl.constexpr = Y.dtype.element_ty
@@ -372,7 +395,7 @@ def heuristic_plan(M: int, N: int, K: int, num_cus: int) -> _Plan:
     sk = 1
     while sk < 8 and 2 * sk * tiles <= num_cus and K % (2 * sk * bk) == 0:
         sk *= 2
-    return _Plan(bm, bn, bk, sk, 4, wm, wn, 8, 1, 8, 0, 0, 0, "")
+    return _Plan(bm, bn, bk, sk, 4, wm, wn, 8, 1, 0, 1, 0, 8, 0, 0, 0, "")
 
 
 def plan_for(M: int, N: int, K: int, num_cus: int) -> _Plan | _SubtiledPlan:
@@ -399,7 +422,7 @@ def _padded_smem(bk, padk, rows):
     return tlx.padded_shared_layout_encoding.with_identity_for([[bk, padk]], [rows, bk], [1, 0])
 
 
-def _compile_options(warps, wpe, wq, sched=""):
+def _compile_options(warps, wpe, wq, sched="", cluster=1):
     options = {"num_warps": warps}
     if wpe:
         options["waves_per_eu"] = wpe
@@ -407,13 +430,23 @@ def _compile_options(warps, wpe, wq, sched=""):
         options["enable_wmma_queuing"] = True
     if sched:
         options["llvm_fn_attrs"] = f"amdgpu-sched-strategy={sched}"
+    if cluster > 1:
+        options["ctas_per_cga"] = (cluster, 1, 1)
     return options
 
 
 @functools.cache
 def _launch_constants(plan: _Plan):
+    warps = plan.WM * plan.WN
+    if plan.FUSED:
+        # Disjoint warp masks for the fused load's members: x on the first half of the warps, the weight on the rest.
+        half = warps // 2
+        xw, ww = (1 << half) - 1, ((1 << warps) - 1) & ~((1 << half) - 1)
+    else:
+        xw = ww = 0
     smem = (_padded_smem(plan.BK, plan.PADK, plan.BM), _padded_smem(plan.BK, plan.PADK, plan.BN))
-    return _wmma_layout(plan.WM, plan.WN), smem, _compile_options(plan.WM * plan.WN, plan.WPE, plan.WQ, plan.SCHED)
+    return (_wmma_layout(plan.WM, plan.WN), smem, xw, ww,
+            _compile_options(warps, plan.WPE, plan.WQ, plan.SCHED, plan.CLUSTER))
 
 
 @functools.cache
@@ -477,6 +510,8 @@ def launch(a, b, out, plan):
             layout, plan.PADK, *smem, **options)
         return out
     tiles = triton.cdiv(N, plan.BN)
+    if tiles % plan.CLUSTER:
+        plan = plan._replace(CLUSTER=1, CB=0)
     vec = plan.VEC
     if vec > 1 and (N % vec or stride_ym % vec or out.data_ptr() % 16):
         vec = 1
@@ -487,10 +522,11 @@ def launch(a, b, out, plan):
         counters = _tile_counters(a.device, tiles)
     else:
         partials = counters = out
-    layout, smem, options = _launch_constants(plan)
+    layout, smem, xw, ww, options = _launch_constants(plan)
     _decode_mm_kernel[(tiles, plan.SK)](
         a, b, out, partials, counters, M, stride_xm, stride_wn, stride_ym, N, K, plan.BM, plan.BN, plan.BK, plan.SK,
-        plan.NB, layout, plan.PADK, *smem, plan.ADV, vec, plan.UNROLL, **options)
+        plan.NB, layout, plan.PADK, *smem, plan.ADV, plan.FUSED, plan.CLUSTER, plan.CB, xw, ww, vec, plan.UNROLL,
+        **options)
     return out
 
 
