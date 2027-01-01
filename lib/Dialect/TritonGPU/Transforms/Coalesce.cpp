@@ -61,20 +61,40 @@ static Attribute pickDescriptorLoadStoreLayout(int numWarps, int threadsPerWarp,
   return layout;
 }
 
+// The peeled concrete layout a user pinned on this tensor type, if any.
+static Attribute getPinnedLayout(Type type) {
+  auto tensorType = dyn_cast<RankedTensorType>(type);
+  if (!tensorType || !containsPinnedEncoding(tensorType.getEncoding()))
+    return nullptr;
+  Attribute concrete = triton::unwrapTlxWrappers(tensorType.getEncoding());
+  return isa_and_nonnull<DistributedEncodingTrait>(concrete) ? concrete
+                                                             : nullptr;
+}
+
 static void pickDescriptorLoadStoreLayout(
     ModuleOp moduleOp, llvm::MapVector<Operation *, Attribute> &layoutMap) {
   int threadsPerWarp = TritonGPUDialect::getThreadsPerWarp(moduleOp);
   moduleOp.walk([&](Operation *op) {
     int numWarps = lookupNumWarps(op);
     if (auto load = dyn_cast<DescriptorOpInterface>(op)) {
-      if (load->getNumResults() == 1)
-        layoutMap[op] = pickDescriptorLoadStoreLayout(
-            numWarps, threadsPerWarp,
-            cast<RankedTensorType>(load->getResult(0).getType()));
+      if (load->getNumResults() == 1) {
+        // A descriptor load has no pointer tensor to carry a pin, so read it
+        // off the result.
+        if (Attribute pinned = getPinnedLayout(load->getResult(0).getType()))
+          layoutMap[op] = pinned;
+        else
+          layoutMap[op] = pickDescriptorLoadStoreLayout(
+              numWarps, threadsPerWarp,
+              cast<RankedTensorType>(load->getResult(0).getType()));
+      }
     }
     if (auto store = dyn_cast<DescriptorStoreLikeOpInterface>(op)) {
-      layoutMap[op] = pickDescriptorLoadStoreLayout(numWarps, threadsPerWarp,
-                                                    store.getSrc().getType());
+      // Likewise, a descriptor store's pin rides only on the stored value.
+      if (Attribute pinned = getPinnedLayout(store.getSrc().getType()))
+        layoutMap[op] = pinned;
+      else
+        layoutMap[op] = pickDescriptorLoadStoreLayout(numWarps, threadsPerWarp,
+                                                      store.getSrc().getType());
     }
   });
 }
@@ -183,17 +203,17 @@ struct CoalescePass : public impl::TritonGPUCoalesceBase<CoalescePass> {
         // and the user's chosen store layout survives to codegen (AMD
         // OptimizeEpilogue leaves it alone since it is no longer a #blocked
         // store).
+        // Likewise a tt.load whose result (in its pointers' layout) is pinned:
+        // loading in a coalesced layout instead converts its pointers, mask and
+        // values, through shared memory unless the two layouts are equivalent.
+        Value pinCarrier;
+        if (auto store = dyn_cast<triton::StoreOp>(curr))
+          pinCarrier = store.getValue();
+        else if (auto load = dyn_cast<triton::LoadOp>(curr))
+          pinCarrier = load.getResult();
         Attribute pinned;
-        if (auto store = dyn_cast<triton::StoreOp>(curr)) {
-          if (auto vt =
-                  dyn_cast<RankedTensorType>(store.getValue().getType())) {
-            if (containsPinnedEncoding(vt.getEncoding())) {
-              Attribute concrete = triton::unwrapTlxWrappers(vt.getEncoding());
-              if (isa_and_nonnull<DistributedEncodingTrait>(concrete))
-                pinned = concrete;
-            }
-          }
-        }
+        if (pinCarrier)
+          pinned = getPinnedLayout(pinCarrier.getType());
         // Likewise respect a user-pinned pointer layout (tlx.require_layout on
         // the pointer tensor with pin=True, including a pin on the offsets that
         // TLX fixup has propagated through the encoding-uniform addptr): the
@@ -202,15 +222,8 @@ struct CoalescePass : public impl::TritonGPUCoalesceBase<CoalescePass> {
         // cannot disagree here, because TLX fixup rejects conflicting pins on
         // an encoding-uniform op before conversion, so checking the value
         // first does not silently discard a different pointer pin.
-        if (!pinned) {
-          Attribute ptrEncoding =
-              cast<RankedTensorType>(ptr.getType()).getEncoding();
-          if (containsPinnedEncoding(ptrEncoding)) {
-            Attribute concrete = triton::unwrapTlxWrappers(ptrEncoding);
-            if (isa_and_nonnull<DistributedEncodingTrait>(concrete))
-              pinned = concrete;
-          }
-        }
+        if (!pinned)
+          pinned = getPinnedLayout(ptr.getType());
         if (pinned) {
           layoutMap[curr] = pinned;
         } else if (!isRadix2Encoding(
