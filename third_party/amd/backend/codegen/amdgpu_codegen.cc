@@ -1,6 +1,9 @@
 #include "LLVMABIGuard.h"
 
+#include "AnchorLDSBases.h"
 #include "DAGBuilder.h"
+#include "LLVMPasses.h"
+#include "MFMASchedule.h"
 #include "triton/Tools/LLVMOptions.h"
 
 #include "llvm/ADT/STLFunctionalExtras.h"
@@ -21,6 +24,7 @@
 #include "llvm/IR/Verifier.h"
 #include "llvm/IRReader/IRReader.h"
 #include "llvm/InitializePasses.h"
+#include "llvm/Linker/Linker.h"
 #include "llvm/MC/MCAsmBackend.h"
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCCodeEmitter.h"
@@ -36,6 +40,10 @@
 #include "llvm/MC/MCTargetOptions.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/PassRegistry.h"
+#include "llvm/Passes/OptimizationLevel.h"
+#include "llvm/Passes/PassBuilder.h"
+#include "llvm/Passes/StandardInstrumentations.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Parallel.h"
@@ -46,16 +54,30 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Transforms/IPO/AlwaysInliner.h"
+#include "llvm/Transforms/InstCombine/InstCombine.h"
+#include "llvm/Transforms/Instrumentation/AddressSanitizer.h"
 #include "llvm/Transforms/Scalar.h"
+
+#ifdef TRITON_AMD_HAS_LLD
+#include "lld/Common/Driver.h"
+#endif
 
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <array>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#ifdef TRITON_AMD_HAS_LLD
+LLD_HAS_DRIVER(elf)
+#endif
 
 #if defined(_WIN32)
 #define TRITON_AMD_EXPORT __declspec(dllexport)
@@ -67,7 +89,7 @@ namespace {
 
 using mlir::triton::tools::ScopedLLVMOptions;
 
-constexpr uint32_t codegenABIVersion = 2;
+constexpr uint32_t codegenABIVersion = 3;
 
 struct CodegenOptions {
   uint32_t abiVersion;
@@ -85,6 +107,27 @@ struct CodegenOptions {
   // Read only by triton_amdgpu_translate_mir_to_asm.
   uint8_t enableMISched;
   uint8_t emitObject;
+};
+
+// Read only by triton_amdgpu_optimize_module. Lists are newline-separated.
+struct ModuleOptions {
+  // Device-library bitcode files to link, keeping only what the kernel needs.
+  const char *externLibraries;
+  // `name=value` or bare `name` attributes set on the kernel after linking and
+  // again after optimization, so they win over attributes LLVM infers.
+  const char *kernelAttributes;
+  // Recorded in llvm.ident with this LLVM's version when nonempty.
+  const char *tritonVersion;
+  uint8_t disableSLPVectorizer;
+  uint8_t disableVectorCombine;
+  uint8_t enableAddressSanitizer;
+  // Sets amdgpu-expert-scheduling-mode on every defined function after
+  // linking, so device-library definitions are covered as well.
+  uint8_t expertSchedulingMode;
+  // Anchors large-constant LDS accesses (anchor_lds_bases).
+  uint8_t anchorLDSBases;
+  // Runs the opt-in MFMA scheduler on the kernel (gfx942 and gfx950 only).
+  uint8_t mfmaSchedule;
 };
 
 std::once_flag targetInitialization;
@@ -179,6 +222,31 @@ collectOptionSettings(const CodegenOptions *options) {
   return settings;
 }
 
+// This LLVM reads most analysis, pass and codegen options (InstCombine, the
+// PassBuilder pipeline switches, LSR, ...) from the LLVMContext rather than
+// from cl::opt, and ScopedLLVMOptions only sets cl::opt and the process-wide
+// copies. Parse every setting that is not a cl::opt into the context as well.
+// The cl::opts are skipped because concurrent compilations sharing the scope
+// would race setting them again. Unknown names stay ignored, as in
+// ScopedLLVMOptions.
+void applyContextOptions(
+    llvm::LLVMContext &context,
+    const std::vector<ScopedLLVMOptions::Setting> &settings) {
+  static std::mutex parseMutex;
+  std::lock_guard<std::mutex> lock(parseMutex);
+  const auto &registered = llvm::cl::getRegisteredOptions();
+  for (const auto &[name, value] : settings) {
+    if (registered.contains(name))
+      continue;
+    std::string argument = "--" + name + "=" + value;
+    const char *argv[] = {"triton", argument.c_str()};
+    std::string diagnostics;
+    llvm::raw_string_ostream stream(diagnostics);
+    (void)llvm::cl::parseCommandLineOptions(context.getLibraryOptions(), argv,
+                                            "", &stream);
+  }
+}
+
 std::unique_ptr<llvm::TargetMachine>
 createTargetMachine(llvm::Module &module, const CodegenOptions *options,
                     char **error) {
@@ -226,6 +294,7 @@ int prepareModule(const char *llvmIR, size_t llvmIRSize,
                   std::optional<ScopedLLVMOptions> &optionScope,
                   std::unique_ptr<llvm::TargetMachine> &machine, char **error) {
   optionScope.emplace(settings);
+  applyContextOptions(context, settings);
 
   llvm::SMDiagnostic diagnostic;
   auto buffer = llvm::MemoryBuffer::getMemBuffer(
@@ -283,6 +352,142 @@ int publish(llvm::StringRef value, char **out, size_t *outSize,
   return 0;
 }
 
+
+llvm::SmallVector<llvm::StringRef, 8> splitLines(const char *list) {
+  llvm::SmallVector<llvm::StringRef, 8> entries;
+  if (list && list[0])
+    llvm::StringRef(list).split(entries, '\n', -1, /*KeepEmpty=*/false);
+  return entries;
+}
+
+// The kernel is the only defined function with external linkage; device
+// libraries and instrumentation helpers are internal.
+llvm::Function *findKernel(llvm::Module &module) {
+  for (llvm::Function &function : module)
+    if (!function.isDeclaration() && function.hasExternalLinkage())
+      return &function;
+  return nullptr;
+}
+
+void setKernelAttributes(llvm::Function &kernel, const char *attributes) {
+  for (llvm::StringRef entry : splitLines(attributes)) {
+    auto [name, value] = entry.split('=');
+    kernel.removeFnAttr(name);
+    if (value.empty())
+      kernel.addFnAttr(name);
+    else
+      kernel.addFnAttr(name, value);
+  }
+}
+
+int linkExternLibraries(llvm::Module &module, const char *libraries,
+                        char **error) {
+  llvm::SmallVector<llvm::StringRef, 8> paths = splitLines(libraries);
+  if (paths.empty())
+    return 0;
+  llvm::Linker linker(module);
+  for (llvm::StringRef path : paths) {
+    llvm::SMDiagnostic diagnostic;
+    std::unique_ptr<llvm::Module> library =
+        llvm::parseIRFile(path, diagnostic, module.getContext());
+    if (!library)
+      return fail("failed to parse library at " + path.str(), error);
+    library->setTargetTriple(module.getTargetTriple());
+    library->setDataLayout(module.getDataLayout());
+
+    std::unordered_set<std::string> definitions;
+    for (llvm::Function &function : library->functions())
+      if (!function.isDeclaration())
+        definitions.insert(function.getName().str());
+
+    if (linker.linkInModule(std::move(library),
+                            llvm::Linker::Flags::LinkOnlyNeeded))
+      return fail("failed to link library at " + path.str(), error);
+
+    // Backends treat external linkage as the mark of a kernel.
+    for (llvm::Function &function : module.functions())
+      if (definitions.count(function.getName().str()))
+        function.setLinkage(llvm::GlobalValue::InternalLinkage);
+  }
+  return 0;
+}
+
+// The O3 pipeline Triton's core library runs for NVIDIA, on this LLVM.
+void runOptimizationPipeline(llvm::Module &module, llvm::TargetMachine &machine,
+                             const ModuleOptions *moduleOptions, bool dumpIR) {
+  llvm::LoopAnalysisManager loopAnalyses;
+  llvm::FunctionAnalysisManager functionAnalyses;
+  llvm::CGSCCAnalysisManager sccAnalyses;
+  llvm::ModuleAnalysisManager moduleAnalyses;
+
+  llvm::PassInstrumentationCallbacks callbacks;
+  llvm::StandardInstrumentations instrumentations(module.getContext(),
+                                                  /*DebugLogging=*/true);
+  bool instrument = false;
+  if (moduleOptions->disableVectorCombine) {
+    // VectorCombinePass::name() is the C++ class name, not "vector-combine".
+    callbacks.registerShouldRunOptionalPassCallback(
+        [](llvm::StringRef passName, llvm::IRUnitRef) {
+          return passName != "VectorCombinePass";
+        });
+    instrument = true;
+  }
+  if (dumpIR) {
+    instrumentations.registerCallbacks(callbacks, &moduleAnalyses);
+    instrument = true;
+  }
+
+  llvm::PipelineTuningOptions tuning;
+  tuning.LoopUnrolling = true;
+  tuning.LoopInterleaving = true;
+  tuning.LoopVectorization = true;
+  tuning.SLPVectorization = !moduleOptions->disableSLPVectorizer;
+
+  llvm::PassBuilder builder(module.getContext(), &machine, tuning, std::nullopt,
+                            instrument ? &callbacks : nullptr);
+  builder.registerModuleAnalyses(moduleAnalyses);
+  builder.registerCGSCCAnalyses(sccAnalyses);
+  builder.registerFunctionAnalyses(functionAnalyses);
+  builder.registerLoopAnalyses(loopAnalyses);
+  builder.crossRegisterProxies(loopAnalyses, functionAnalyses, sccAnalyses,
+                               moduleAnalyses);
+  builder.registerVectorizerStartEPCallback(
+      [](llvm::FunctionPassManager &passes, llvm::OptimizationLevel) {
+        // Triton emits large structs of scalars; splitting their phis first
+        // keeps them from pessimising the passes that follow.
+        passes.addPass(llvm::BreakStructPhiNodesPass());
+        passes.addPass(llvm::InstCombinePass());
+      });
+
+  llvm::ModulePassManager passes;
+  if (moduleOptions->enableAddressSanitizer)
+    passes.addPass(llvm::AddressSanitizerPass(llvm::AddressSanitizerOptions()));
+  passes.addPass(
+      builder.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O3));
+  passes.run(module, moduleAnalyses);
+}
+
+void addVersionInfo(llvm::Module &module, llvm::StringRef tritonVersion) {
+  llvm::LLVMContext &context = module.getContext();
+  // llvm.ident, so the versions also appear in the assembly.
+  llvm::NamedMDNode *ident = module.getOrInsertNamedMetadata("llvm.ident");
+  auto add = [&](const llvm::Twine &text) {
+    ident->addOperand(
+        llvm::MDNode::get(context, {llvm::MDString::get(context, text.str())}));
+  };
+  add("Triton version " + tritonVersion);
+  add(llvm::Twine("LLVM version " LLVM_VERSION_STRING " (") +
+      TRITON_AMD_LLVM_REVISION + ")");
+}
+
+void disablePrintInlining(llvm::Module &module) {
+  // Inlining printf slows compilation down significantly.
+  for (llvm::Function &function : module.functions())
+    if (function.hasName() &&
+        (function.getName().starts_with("__ockl_fprintf") ||
+         function.getName().starts_with("__ockl_printf")))
+      function.addFnAttr(llvm::Attribute::NoInline);
+}
 } // namespace
 
 extern "C" void triton_amdgpu_free(void *pointer);
@@ -452,6 +657,7 @@ triton_amdgpu_translate_mir_to_asm(const char *mirText, size_t mirTextSize,
   ScopedLLVMOptions optionScope(settings);
 
   llvm::LLVMContext context;
+  applyContextOptions(context, settings);
   auto buffer = llvm::MemoryBuffer::getMemBuffer(
       llvm::StringRef(mirText, mirTextSize), "triton-amd-mir", false);
   std::unique_ptr<llvm::MIRParser> mirParser =
@@ -583,6 +789,152 @@ triton_amdgpu_assemble(const char *assembly, size_t assemblySize,
 
   return publish(llvm::StringRef(result.data(), result.size()), object,
                  objectSize, "AMD object result", error);
+}
+
+// Take the LLVM IR Triton's core library translated from MLIR (bitcode or
+// text) through every LLVM step before code generation: data layout,
+// device-library linking, the O3 pipeline and the AMD fixups after it. Returns
+// the optimized module as text, which is the llir stage.
+extern "C" TRITON_AMD_EXPORT int triton_amdgpu_optimize_module(
+    const char *llvmIR, size_t llvmIRSize, const CodegenOptions *options,
+    const ModuleOptions *moduleOptions, char **optimizedIR,
+    size_t *optimizedIRSize, char **error) {
+  if (error)
+    *error = nullptr;
+  if (optimizedIR)
+    *optimizedIR = nullptr;
+  if (optimizedIRSize)
+    *optimizedIRSize = 0;
+
+  if (!llvmIR || !options || !moduleOptions || !optimizedIR ||
+      !optimizedIRSize)
+    return fail("invalid AMD module optimization arguments", error);
+  if (int status = validateOptions(options, error))
+    return status;
+
+  std::call_once(targetInitialization, initializeTarget);
+
+  std::vector<ScopedLLVMOptions::Setting> settings =
+      collectOptionSettings(options);
+  ScopedLLVMOptions optionScope(settings);
+
+  llvm::LLVMContext context;
+  applyContextOptions(context, settings);
+  llvm::SMDiagnostic diagnostic;
+  auto buffer = llvm::MemoryBuffer::getMemBuffer(
+      llvm::StringRef(llvmIR, llvmIRSize), "triton-amd-llir", false);
+  std::unique_ptr<llvm::Module> module =
+      llvm::parseIR(buffer->getMemBufferRef(), diagnostic, context);
+  if (!module) {
+    std::string message;
+    llvm::raw_string_ostream stream(message);
+    diagnostic.print("triton-amd-llir", stream);
+    return fail(message, error);
+  }
+
+  llvm::Function *kernel = findKernel(*module);
+  if (!kernel)
+    return fail("could not find the kernel function", error);
+
+  std::unique_ptr<llvm::TargetMachine> machine =
+      createTargetMachine(*module, options, error);
+  if (!machine)
+    return 1;
+
+  if (int status =
+          linkExternLibraries(*module, moduleOptions->externLibraries, error))
+    return status;
+
+  if (moduleOptions->expertSchedulingMode)
+    for (llvm::Function &function : module->functions())
+      if (!function.isDeclaration())
+        function.addFnAttr("amdgpu-expert-scheduling-mode", "true");
+
+  // Pipeline-affecting attributes such as amdgpu-sched-strategy must be
+  // present while the optimizer runs.
+  setKernelAttributes(*kernel, moduleOptions->kernelAttributes);
+
+  if (!options->disableOptimization) {
+    if (options->enableFPFusion)
+      enableFPContraction(*module);
+    runOptimizationPipeline(*module, *machine, moduleOptions, options->dumpIR);
+  }
+
+  // User attributes take precedence over attributes the optimizer inferred.
+  setKernelAttributes(*kernel, moduleOptions->kernelAttributes);
+
+  // With architected SGPRs the workgroup IDs live in ttmp7/ttmp9, and Y must
+  // be masked unless Z is known unused. The optimizer infers these attributes
+  // from workgroup.id calls, but a dispatch dimension can be used without one.
+  if (machine->getMCSubtargetInfo().checkFeatures("+architected-sgprs")) {
+    kernel->removeFnAttr("amdgpu-no-workgroup-id-x");
+    kernel->removeFnAttr("amdgpu-no-workgroup-id-y");
+    kernel->removeFnAttr("amdgpu-no-workgroup-id-z");
+  }
+
+  if (moduleOptions->anchorLDSBases)
+    mlir::triton::AMD::runAnchorLDSBasesPass(*kernel);
+
+  if (moduleOptions->mfmaSchedule)
+    mlir::triton::AMD::runMFMASchedulePass(*kernel, options->processor);
+
+  // Device libraries carry Clang version and OpenCL metadata nothing reads.
+  if (llvm::NamedMDNode *ident = module->getNamedMetadata("llvm.ident"))
+    module->eraseNamedMetadata(ident);
+  if (llvm::NamedMDNode *version =
+          module->getNamedMetadata("opencl.ocl.version"))
+    module->eraseNamedMetadata(version);
+
+  if (moduleOptions->tritonVersion && moduleOptions->tritonVersion[0])
+    addVersionInfo(*module, moduleOptions->tritonVersion);
+
+  disablePrintInlining(*module);
+
+  reportTimings(options);
+
+  std::string text;
+  {
+    llvm::raw_string_ostream stream(text);
+    module->print(stream, nullptr);
+  }
+  return publish(text, optimizedIR, optimizedIRSize, "optimized LLVM IR",
+                 error);
+}
+
+// Link the relocatable object triton_amdgpu_assemble produced into the final
+// code object with this LLVM's LLD. Returns 2 when the library was built
+// without LLD, so the caller can fall back to another linker.
+extern "C" TRITON_AMD_EXPORT int triton_amdgpu_link(const char *objectPath,
+                                                    const char *outputPath,
+                                                    char **error) {
+  if (error)
+    *error = nullptr;
+  if (!objectPath || !outputPath)
+    return fail("invalid AMD link arguments", error);
+#ifndef TRITON_AMD_HAS_LLD
+  fail("this AMD code generator was built without LLD", error);
+  return 2;
+#else
+  // LLD resets every LLVM command line option while it parses its arguments,
+  // so no compilation that depends on them may be in flight.
+  mlir::triton::tools::ExclusiveLLVMOptionAccess exclusiveOptions;
+  // --threads=1: LLD's parallelFor uses LLVM's thread pool, which hangs at
+  // cleanup in a forked child. --build-id=sha1 lets debuggers and symbol
+  // servers find the code object; identical objects get identical IDs.
+  std::array arguments{"ld.lld",   "--threads=1", "-shared", "--build-id=sha1",
+                       objectPath, "-o",          outputPath};
+  std::string message;
+  llvm::raw_string_ostream errors(message);
+  lld::Result result = lld::lldMain(arguments, llvm::outs(), errors,
+                                    {{lld::Gnu, &lld::elf::link}});
+  if (result.retCode || !result.canRunAgain) {
+    errors.flush();
+    return fail(message.empty() ? std::string("LLD failed without a message")
+                                : message,
+                error);
+  }
+  return 0;
+#endif
 }
 
 extern "C" TRITON_AMD_EXPORT void triton_amdgpu_free(void *pointer) {

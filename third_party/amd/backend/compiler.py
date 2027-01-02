@@ -19,7 +19,7 @@ from pathlib import Path
 MAX_INT_32 = 2**31 - 1
 
 # Bump for local AMD LLVM changes that affect generated kernels.
-_AMD_CODEGEN_CACHE_VERSION = 9
+_AMD_CODEGEN_CACHE_VERSION = 10
 
 
 def get_amd_codegen_path() -> str:
@@ -32,6 +32,11 @@ def get_amd_codegen_path() -> str:
     else:
         library = "libtriton_amd_codegen.so"
     return str(Path(__file__).parent / "lib" / library)
+
+
+def _triton_version() -> str:
+    import triton
+    return triton.__version__
 
 
 def get_amd_bitcode_path(name: str) -> str:
@@ -56,6 +61,21 @@ class _AMDGPUCodegenOptions(ctypes.Structure):
         # Read only by triton_amdgpu_translate_mir_to_asm.
         ("enable_misched", ctypes.c_uint8),
         ("emit_object", ctypes.c_uint8),
+    ]
+
+
+class _AMDGPUModuleOptions(ctypes.Structure):
+    # Read only by triton_amdgpu_optimize_module. Lists are newline-separated.
+    _fields_ = [
+        ("extern_libraries", ctypes.c_char_p),
+        ("kernel_attributes", ctypes.c_char_p),
+        ("triton_version", ctypes.c_char_p),
+        ("disable_slp_vectorizer", ctypes.c_uint8),
+        ("disable_vector_combine", ctypes.c_uint8),
+        ("enable_address_sanitizer", ctypes.c_uint8),
+        ("expert_scheduling_mode", ctypes.c_uint8),
+        ("anchor_lds_bases", ctypes.c_uint8),
+        ("mfma_schedule", ctypes.c_uint8),
     ]
 
 
@@ -103,6 +123,18 @@ def _load_amd_codegen(path: str):
         ctypes.POINTER(ctypes.c_void_p),
     ]
     library.triton_amdgpu_translate_mir_to_asm.restype = ctypes.c_int
+    library.triton_amdgpu_optimize_module.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(_AMDGPUCodegenOptions),
+        ctypes.POINTER(_AMDGPUModuleOptions),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    library.triton_amdgpu_optimize_module.restype = ctypes.c_int
+    library.triton_amdgpu_link.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
+    library.triton_amdgpu_link.restype = ctypes.c_int
     library.triton_amdgpu_free.argtypes = [ctypes.c_void_p]
     library.triton_amdgpu_free.restype = None
     library.triton_amdgpu_revision.argtypes = []
@@ -131,19 +163,31 @@ def _upgrade_legacy_named_barrier_address_spaces(src: str) -> str:
     return upgraded
 
 
-def _serialize_for_amd_codegen(src: str, enable_fp_fusion: bool) -> bytes:
+def _serialize_from_core_llvm(src: str) -> bytes:
+    """Hand LLVM IR printed by Triton's core LLVM to the AMD LLVM.
+
+    The MLIR translation is the only LLVM step of an AMD compilation that runs
+    on the core LLVM. Its output crosses over as bitcode: newer LLVMs read older
+    bitcode, whereas textual IR has no backwards-compatibility guarantee.
+    """
     upgraded_src = _upgrade_legacy_named_barrier_address_spaces(src)
     if upgraded_src == src:
-        # Serialize with Triton's LLVM: newer backends support older bitcode,
-        # whereas textual IR has no backwards-compatibility guarantee.
-        # Express fusion permission in the IR because newer LLVM versions no
-        # longer honor TargetOptions::AllowFPOpFusion during code generation.
-        return llvm.to_bitcode(src, enable_fp_fusion)
+        return llvm.to_bitcode(src, False)
     # LLVM commit 5bf967cb132b changed named-barrier intrinsic operands from
     # address space 3 to 15. The bitcode reader rejects the legacy signature
     # before the standalone code generator can upgrade the module, so send
     # the narrowly upgraded module as text.
     return upgraded_src.encode("utf-8")
+
+
+def _encode_for_amd_codegen(src: str) -> bytes:
+    """Hand the llir stage to the AMD LLVM that printed it.
+
+    make_llir's output comes from triton_amdgpu_optimize_module, so it is text
+    in the AMD LLVM's own syntax: the core LLVM must not parse it. Fusion
+    permission is expressed in the IR by the code generator itself.
+    """
+    return _upgrade_legacy_named_barrier_address_spaces(src).encode("utf-8")
 
 
 def _codegen_options(triple: str, processor: str, features: str, *, flags: list[str], enable_fp_fusion: bool,
@@ -153,7 +197,7 @@ def _codegen_options(triple: str, processor: str, features: str, *, flags: list[
     return _AMDGPUCodegenOptions(
         # Must match codegenABIVersion in
         # third_party/amd/backend/codegen/amdgpu_codegen.cc.
-        2,
+        3,
         triple.encode("utf-8"),
         processor.encode("utf-8"),
         features.encode("utf-8"),
@@ -182,7 +226,7 @@ def compile_amdgpu(src: str, triple: str, processor: str, features: str, *, flag
                    disable_optimization: bool, canonicalize_gep: bool, disabled_passes: str, dump_ir: bool,
                    enable_timing: bool) -> str:
     library = _load_amd_codegen(get_amd_codegen_path())
-    llvm_ir = _serialize_for_amd_codegen(src, enable_fp_fusion)
+    llvm_ir = _encode_for_amd_codegen(src)
     options = _codegen_options(
         triple,
         processor,
@@ -208,6 +252,80 @@ def compile_amdgpu(src: str, triple: str, processor: str, features: str, *, flag
         library.triton_amdgpu_free(assembly)
 
 
+def optimize_amdgpu(src: str, triple: str, processor: str, *, flags: list[str], enable_fp_fusion: bool,
+                    extern_libs: list[str], kernel_attributes, disable_optimization: bool, disabled_passes: str,
+                    disable_slp_vectorizer: bool, disable_vector_combine: bool, enable_address_sanitizer: bool,
+                    expert_scheduling_mode: bool, anchor_lds_bases: bool, mfma_schedule: bool, triton_version: str, dump_ir: bool,
+                    enable_timing: bool) -> str:
+    """Run every LLVM step before code generation on the AMD LLVM.
+
+    `src` is the core LLVM's MLIR translation. The AMD code generator sets the
+    data layout, links `extern_libs`, runs the O3 pipeline and the AMD fixups
+    after it, and returns the optimized module as text: the llir stage.
+    """
+    library = _load_amd_codegen(get_amd_codegen_path())
+    llvm_ir = _serialize_from_core_llvm(src)
+    options = _codegen_options(
+        triple,
+        processor,
+        "",
+        flags=flags,
+        enable_fp_fusion=enable_fp_fusion,
+        disable_optimization=disable_optimization,
+        disabled_passes=disabled_passes,
+        dump_ir=dump_ir,
+        enable_timing=enable_timing,
+    )
+    module_options = _AMDGPUModuleOptions(
+        "\n".join(extern_libs).encode("utf-8"),
+        "\n".join(f"{name}={value}" if value else name for name, value in kernel_attributes).encode("utf-8"),
+        triton_version.encode("utf-8"),
+        disable_slp_vectorizer,
+        disable_vector_combine,
+        enable_address_sanitizer,
+        expert_scheduling_mode,
+        anchor_lds_bases,
+        mfma_schedule,
+    )
+    optimized = ctypes.c_void_p()
+    optimized_size = ctypes.c_size_t()
+    error = ctypes.c_void_p()
+    status = library.triton_amdgpu_optimize_module(llvm_ir, len(llvm_ir), ctypes.byref(options),
+                                                   ctypes.byref(module_options), ctypes.byref(optimized),
+                                                   ctypes.byref(optimized_size), ctypes.byref(error))
+    if status:
+        _raise_codegen_error(library, error, "unknown AMD module optimization failure")
+    try:
+        return ctypes.string_at(optimized, optimized_size.value).decode("utf-8")
+    finally:
+        library.triton_amdgpu_free(optimized)
+
+
+# triton_amdgpu_link returns this when the library was built without lld.
+_AMD_LINK_UNAVAILABLE = 2
+
+
+def link_amdgpu(object_path: str, output_path: str) -> None:
+    """Link an assembled AMDGCN object into an HSACO with the AMD LLVM's lld."""
+    library = _load_amd_codegen(get_amd_codegen_path())
+    error = ctypes.c_void_p()
+    status = library.triton_amdgpu_link(object_path.encode("utf-8"), output_path.encode("utf-8"), ctypes.byref(error))
+    if status == _AMD_LINK_UNAVAILABLE:
+        # A library built from an AMD LLVM SDK without lld (see
+        # codegen/CMakeLists.txt). Link with the lld in Triton's core library.
+        if error.value:
+            library.triton_amdgpu_free(error)
+        amd.link_hsaco(object_path, output_path)
+        return
+    if status:
+        message = ctypes.string_at(error).decode("utf-8") if error.value else "unknown AMD link failure"
+        if error.value:
+            library.triton_amdgpu_free(error)
+        revision = library.triton_amdgpu_revision().decode("utf-8")
+        raise RuntimeError(f"AMD LLVM {revision}: LLD failed to link hsaco source {object_path} into object file "
+                           f"{output_path} because {message}")
+
+
 # Separates the MIR body from the scheduling DAG in a dumped MIR file. The
 # marker is preceded by a bare `---`, which opens the YAML document the DAG text
 # occupies; neither belongs to the MIR.
@@ -230,7 +348,7 @@ def translate_to_mir(src: str, triple: str, processor: str, features: str, flags
     shipped AMDGCN, so the dumped MIR describes what actually gets compiled.
     """
     library = _load_amd_codegen(get_amd_codegen_path())
-    llvm_ir = _serialize_for_amd_codegen(src, enable_fp_fusion)
+    llvm_ir = _encode_for_amd_codegen(src)
     options = _codegen_options(triple, processor, features, flags=flags, enable_fp_fusion=enable_fp_fusion,
                                disabled_passes=disabled_passes, dump_ir=dump_ir)
     mir = ctypes.c_void_p()
@@ -1103,16 +1221,14 @@ class HIPBackend(BaseBackend):
             passes.llvmir.add_di_local_variable(pm)
             pm.run(mod, "make_llir.dump_ir_extract_di_local_variables")
 
-        # LLVM-IR (MLIR) -> LLVM-IR (LLVM)
-        llvm.init_targets()
+        # LLVM-IR (MLIR) -> LLVM-IR (LLVM). Translating MLIR is the only LLVM step
+        # of an AMD compilation that runs on Triton's core LLVM; everything after
+        # it (data layout, device libraries, O3, code generation, assembly and
+        # the HSACO link) runs on the AMD LLVM in the standalone code generator.
         context = llvm.context()
         llvm_mod = llvm.to_module(mod, context)
         target_triple = amd.get_target_triple(options.arch)
         amd.attach_target_triple(llvm_mod, options.arch)
-        target_features = ''
-        if knobs.compilation.enable_asan:
-            target_features = '+xnack'
-        llvm.attach_datalayout(llvm_mod, target_triple, options.arch, target_features, get_llvm_flags(options), "")
 
         # Set various control constants on the LLVM module so that device
         # libraries can resolve references to them.
@@ -1171,54 +1287,11 @@ class HIPBackend(BaseBackend):
         # from memory.
         amd.set_all_fn_arg_inreg(kernel_fn)
 
+        extern_libs = []
         if knobs.compilation.enable_asan:
-            paths = [get_amd_bitcode_path(name) for name in ("asanrtl", "ocml", "ockl")]
-            llvm.link_extern_libs(llvm_mod, paths)
+            extern_libs = [get_amd_bitcode_path(name) for name in ("asanrtl", "ocml", "ockl")]
         elif options.extern_libs:
-            paths = [path for (name, path) in options.extern_libs if amd.need_extern_lib(llvm_mod, name)]
-            if len(paths) > 0:
-                llvm.link_extern_libs(llvm_mod, paths)
-
-        if is_expert_scheduling_enabled(options.base_arch):
-            # LLVM reads this attribute per function. Apply it after linking so
-            # external device-library definitions are covered as well.
-            for fn in llvm_mod.get_functions():
-                if not fn.is_declaration():
-                    fn.add_fn_attr("amdgpu-expert-scheduling-mode", "true")
-
-        # Apply user attributes before optimization as well as after it below:
-        # pipeline-affecting attributes (e.g. amdgpu-sched-strategy) must be
-        # present while optimize_module runs, and the later pass lets them
-        # overrule compiler-managed attributes.
-        for name, value in options.llvm_fn_attrs:
-            kernel_fn.remove_fn_attr(name)
-            kernel_fn.add_fn_attr(name, value)
-
-        # Keep VectorCombine on by default for stable gfx950 BF16 and FP8 code generation.
-        llvm.optimize_module(llvm_mod, llvm.OPTIMIZE_O3, options.arch, '', get_llvm_flags(options),
-                             options.enable_fp_fusion, disable_vector_combine=(options.disable_vector_combine
-                                                                               or options.arch != "gfx950"))
-        # Apply user-provided attributes after optimization so they take
-        # precedence over attributes managed above.
-        for name, value in options.llvm_fn_attrs:
-            kernel_fn.remove_fn_attr(name)
-            kernel_fn.add_fn_attr(name, value)
-
-        # Architectures with architected SGPRs store the workgroup id in ttmp9 (X) and ttmp7 (Y[15:0], Z[31:16]).
-        # These attributes are used to determine if Z should be masked out when loading Y. They are inferred during
-        # optimize_module from calls to @llvm.amdgcn.workgroup.id.x/y/z(). We cannot rely on this because a
-        # dispatch dimensions might be used even if there is no program_id() call for it.
-        if amd.has_architected_sgprs(options.arch):
-            kernel_fn.remove_fn_attr("amdgpu-no-workgroup-id-x")
-            kernel_fn.remove_fn_attr("amdgpu-no-workgroup-id-y")
-            kernel_fn.remove_fn_attr("amdgpu-no-workgroup-id-z")
-
-        if options.anchor_lds_bases or knobs.amd.anchor_lds_bases:
-            amd.add_anchor_lds_bases_llvm_pass(kernel_fn)
-
-        # Opt-in MFMA scheduler, see the schedule_hint option (validated in parse_options).
-        if options.schedule_hint == "mfma-schedule" and options.arch in ("gfx942", "gfx950"):
-            amd.add_mfma_schedule_pass(kernel_fn, options.arch)
+            extern_libs = [path for (name, path) in options.extern_libs if amd.need_extern_lib(llvm_mod, name)]
 
         # Get some metadata
         metadata["num_warps"] = total_warps_num
@@ -1229,14 +1302,50 @@ class HIPBackend(BaseBackend):
         metadata["profile_scratch_align"] = (src.get_int_attr("ttg.profile_scratch_memory_alignment") or 1)
         attach_shared_memory_breakdown(src, metadata)
 
-        amd.cleanup_bitcode_metadata(llvm_mod)
-        # Add Triton and LLVM versions to the dumped IR.
-        if knobs.compilation.dump_ir:
-            llvm.add_version_info(llvm_mod)
-        # Disable inlining of print related functions,
-        # because inlining of these function could slow down compilation significantly
-        amd.disable_print_inline(llvm_mod)
-        return str(llvm_mod)
+        if os.environ.get("LLVM_PASS_PLUGIN_PATH"):
+            # The AMD code generator hides its LLVM, so no plugin can link
+            # against it, and a plugin built for the core LLVM would not match.
+            warnings.warn("LLVM_PASS_PLUGIN_PATH is ignored for AMD targets: their LLVM pipeline runs in the "
+                          "standalone AMD code generator, which cannot load pass plugins")
+
+        # The AMD code generator sets the data layout, links the device libraries
+        # and applies, in this order: amdgpu-expert-scheduling-mode on every
+        # defined function (so device-library definitions are covered), the user
+        # attributes (pipeline-affecting ones such as amdgpu-sched-strategy must
+        # be present while the optimizer runs), the O3 pipeline, the user
+        # attributes again (so they overrule compiler-inferred ones), removal of
+        # the amdgpu-no-workgroup-id-* attributes on targets with architected
+        # SGPRs (a dispatch dimension can be used without a program_id() call),
+        # the LDS-base anchoring and the opt-in MFMA scheduler when enabled, and the metadata and printf-inlining cleanup.
+        disabled_passes = ""
+        disable_llvm_opt = knobs.getenv_bool("DISABLE_LLVM_OPT", False)
+        if not disable_llvm_opt:
+            requested_passes = os.environ.get("DISABLE_LLVM_OPT", "")
+            if requested_passes.lower() not in {"0", "false", "off"}:
+                disabled_passes = requested_passes
+        return optimize_amdgpu(
+            str(llvm_mod),
+            target_triple,
+            options.arch,
+            flags=get_llvm_flags(options),
+            enable_fp_fusion=options.enable_fp_fusion,
+            extern_libs=extern_libs,
+            kernel_attributes=options.llvm_fn_attrs,
+            disable_optimization=disable_llvm_opt,
+            disabled_passes=disabled_passes,
+            disable_slp_vectorizer=knobs.getenv_bool("TRITON_DISABLE_SLPVECTORIZATION", False),
+            # Keep VectorCombine on by default for stable gfx950 BF16 and FP8 code generation.
+            disable_vector_combine=options.disable_vector_combine or options.arch != "gfx950",
+            enable_address_sanitizer=knobs.compilation.enable_asan,
+            expert_scheduling_mode=is_expert_scheduling_enabled(options.base_arch),
+            anchor_lds_bases=options.anchor_lds_bases or knobs.amd.anchor_lds_bases,
+            # Opt-in MFMA scheduler, see the schedule_hint option (validated in parse_options).
+            mfma_schedule=options.schedule_hint == "mfma-schedule" and options.arch in ("gfx942", "gfx950"),
+            # Add Triton and LLVM versions to the dumped IR.
+            triton_version=_triton_version() if knobs.compilation.dump_ir else "",
+            dump_ir=knobs.getenv_bool("LLVM_IR_ENABLE_DUMP", False),
+            enable_timing=knobs.getenv_bool("LLVM_ENABLE_TIMING", False),
+        )
 
     @staticmethod
     def make_amdgcn(src, metadata, options):
@@ -1303,7 +1412,7 @@ class HIPBackend(BaseBackend):
             with tempfile.NamedTemporaryFile() as tmp_in:
                 with open(tmp_in.name, "wb") as fd_in:
                     fd_in.write(hsaco)
-                amd.link_hsaco(tmp_in.name, tmp_out.name)
+                link_amdgpu(tmp_in.name, tmp_out.name)
             with open(tmp_out.name, "rb") as fd_out:
                 ret = fd_out.read()
         return ret
