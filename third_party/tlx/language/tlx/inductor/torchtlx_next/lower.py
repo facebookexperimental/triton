@@ -36,8 +36,11 @@ def num_sms() -> int:
 
 
 def device_limits() -> DeviceLimits:
-    """The target's on-chip budgets as the driver reports them; the Blackwell table without a visible GPU."""
+    """The target's on-chip budgets as the driver reports them; the Blackwell table without a visible GPU. Hopper's
+    have no TMEM columns, which selects the register-accumulator lowering (``registers``)."""
     t = current_target()
+    if t.is_hopper:
+        return DeviceLimits(t.smem_bytes, None)
     return DeviceLimits(t.smem_bytes, t.tmem_columns) if t.has_device and t.tmem_columns else BLACKWELL_LIMITS
 
 
@@ -82,11 +85,17 @@ class GemmConfig:
     # partial accumulator to a workspace; the row kernel that follows sums them in a fixed order before
     # running the whole epilogue (bias once, the rounding point, any reduction).
     split_k: int = 1
-    # Warps of the epilogue role (the kernel's default warp group), tlx.ops roles only.
-    epi_warps: int = 4
     # Row epilogue over a cluster of this many CTAs along n (CTA rank = n tile): each reduction level
     # exchanges per-row partials over DSMEM. tlx.ops roles, single-CTA MMA only.
     reduce_ctas: int = 1
+    # Register accumulators only: compute the transpose B^T @ A^T (n takes the 64-row pieces), and add up the A
+    # operand's sum over a split K from the tiles the MMA reads (``registers.OperandSum``).
+    swap: bool = False
+    operand_sum: bool = False
+    # ... apply the maps that produce the A operand to its SMEM tiles (``registers.OperandMap``) instead of reading
+    # it from HBM, and run this many programs per SM (each with its share of the registers and of SMEM).
+    map_a: bool = False
+    programs_per_sm: int = 1
 
 
 @dataclasses.dataclass(frozen=True)
@@ -111,6 +120,8 @@ class Strategy:
     # The composition recipe per streamed edge (``configs.CompositionRecipe.id``); absent: the first STREAM
     # recipe of the Configs used to lower.
     recipes: dict[tuple[str, str], str] = dataclasses.field(default_factory=dict)
+    # Register accumulators only: contractions that share an operand and run in one kernel, under one config.
+    groups: tuple[tuple[str, ...], ...] = ()
 
 
 @dataclasses.dataclass
@@ -143,6 +154,8 @@ class Lowered:
     launches: list[Launch]
     # Internal values written to HBM between kernels, allocated in value-axis order.
     scratch: list[str]
+    # The arch the kernels are specialized to ("sm100" or "sm90"): it selects the emitted roles and the guard.
+    arch: str = "sm100"
 
 
 # ---------------------------------------------------------------------------
@@ -225,7 +238,8 @@ def region(prog: Program, c: str, full_row: bool = False, split: bool = False,
         need.update(epilogue_riders(prog, c))
     for op in reversed(prog.ops):
         if op.out in need:
-            need.update(i for i in op.inputs if isinstance(prog.producer(i), Map) and not near[i] and i not in fixed)
+            need.update(i for i in op.inputs
+                        if isinstance(prog.producer(i), Map) and not near[i] and (i not in fixed or i in prog.remat))
     return [op for op in prog.ops if op.out in need]
 
 
@@ -286,7 +300,8 @@ def _with_free_maps(prog: Program, ops: list, near: dict[str, frozenset[str]]) -
     fixed = reduced(prog)
     for op in reversed(prog.ops):
         if op.out in need:
-            need.update(i for i in op.inputs if isinstance(prog.producer(i), Map) and not near[i] and i not in fixed)
+            need.update(i for i in op.inputs
+                        if isinstance(prog.producer(i), Map) and not near[i] and (i not in fixed or i in prog.remat))
     return [op for op in prog.ops if op.out in need]
 
 
@@ -1040,9 +1055,8 @@ def single_gemm_tlx_ops(prog: Program, c: Contract, cfg: GemmConfig, stored: lis
         smem.append(Buffer("red_buf", (cfg.block_m, 1), "fp32", Space.SMEM, 2 * rc * len(_region_reduces(prog, c.out))))
     launch = _finish(
         prog, name, [], hbm, [v for v in stored if f"{v}_desc" not in descs],
-        region(prog, c.out, cfg.row_epilogue, splits > 1, True), [buf_a, buf_b, *ring.buffers[2:], acc] + smem, channels,
-        tasks, prologue,
-        {
+        region(prog, c.out, cfg.row_epilogue, splits > 1, True), [buf_a, buf_b, *ring.buffers[2:], acc] + smem,
+        channels, tasks, prologue, {
             "BM": cfg.block_m, "BN": cfg.block_n, "BK": cfg.block_k, "GROUP_M": group_m, "NUM_SMS": stride, "K_TILES":
             k // cfg.block_k, "NUM_TILES": num_tiles, "NUM_CTAS": nc
         }, (grid, ))
@@ -1878,13 +1892,13 @@ def _column_roles(prog: Program, ops: list, partials: dict[str, Partial] | None)
 
 
 def column_kernels(prog: Program, ops: list, stored: list[str], names: tuple[str, str],
-                   defaults: RowDefaults = DEFAULT.row_defaults) -> list[Launch] | None:
+                   defaults: RowDefaults = DEFAULT.row_defaults, ragged: bool = False) -> list[Launch] | None:
     """Reductions over the leading axis ``a`` of ``[a, c]`` values, as an ``a``-partitioned kernel and a combine.
 
     Part ``p`` of the first kernel walks a contiguous range of ``a`` in ``[BM, BN]`` tiles (coalesced along
     ``c``), stores the per-element sinks, and writes an fp32 partial sum per column. The combine sums the parts
     in fixed order (the split-K contract), then runs the ops that follow the reductions. None when the extents
-    allow no such partition.
+    allow no such partition; ``ragged`` also partitions an ``a`` that is no multiple of the tile, masking its end.
     """
     r = _column_roles(prog, ops, None)
     if r is None:
@@ -1893,16 +1907,18 @@ def column_kernels(prog: Program, ops: list, stored: list[str], names: tuple[str
     bn = next((b for b in (128, 64, 32, 16) if n_ext % b == 0), 0)
     # Each thread keeps BM * BN / (32 * 8) fp32 running sums; the rows are reduced once, after the walk.
     bm, col_warps = 64, 8
-    if not bn or m_ext % (2 * bm):
+    pad = -(-m_ext // bm) * bm if ragged else m_ext
+    if not bn or pad % (2 * bm) and not ragged:
         return None
     col_blocks = n_ext // bn
     # Two waves of ``programs_per_sm``: enough programs to hide load latency, few enough to keep the combine short.
     target, parts = 2 * defaults.programs_per_sm * num_sms(), 1
-    while 2 * parts * col_blocks <= target and m_ext % (2 * parts * bm) == 0:
+    while 2 * parts * col_blocks <= target and (pad % (2 * parts * bm) == 0 or ragged and pad > 2 * parts * bm):
         parts *= 2
     if parts < 2:
         return None
-    rows_per_part = m_ext // parts
+    rows_per_part = -(-pad // (parts * bm)) * bm
+    ragged = rows_per_part * parts != m_ext
     reduces = [op for op in ops if isinstance(op, Reduce)]
     produced = {op.out for op in ops}
     for v in {i for op in ops for i in op.inputs} - produced:
@@ -1924,11 +1940,15 @@ def column_kernels(prog: Program, ops: list, stored: list[str], names: tuple[str
     with w.block(f"for it in range({rows_per_part // bm}):"):
         w(f"rows = part * {rows_per_part} + it * BM + tl.arange(0, BM)")
         ctx = TileContext(prog, r, w, {}, hbm)
+        if ragged:
+            w(f"rmask = rows < {m_ext}")
+            ctx.row_mask = "rmask"
         ctx.emit(_map_closure(ops, [op.x for op in reduces] + tile_sinks, set()))
         for v in tile_sinks:
             ctx.store(v)
         for op in reduces:
-            w(f"acc_{op.out} += ({ctx.ref(op.x)}).to(tl.float32)")
+            x = f"({ctx.ref(op.x)}).to(tl.float32)"
+            w(f"acc_{op.out} += " + (f"tl.where(rmask[:, None], {x}, 0.0)" if ragged else x))
     for op in reduces:
         w(f"tl.store({op.out}_ws + part * {n_ext} + cols[None, :], tl.sum(acc_{op.out}, axis=0)[None, :])")
     in_params, in_args = _ptr_params(prog, sorted(hbm))
@@ -2011,7 +2031,7 @@ def lower(prog: Program, strategy: Strategy, limits: DeviceLimits = BLACKWELL_LI
           configs: Configs = DEFAULT) -> Lowered:
     """``only``: lower just the kernels covering these contractions (to validate one unit)."""
     # The hand-wired references import this module; they are loaded only when a strategy asks for one.
-    from . import reference
+    from . import reference, registers
 
     prog = copy.deepcopy(prog)
     contracts = prog.contracts()
@@ -2069,13 +2089,56 @@ def lower(prog: Program, strategy: Strategy, limits: DeviceLimits = BLACKWELL_LI
             only is None or k in only) and strategy.configs[k].split_k == 1 and not strategy.configs[k].row_epilogue
     }
 
+    reg = registers.on_registers(limits)
+    group_of = {c: g for g in strategy.groups for c in g}
+    if not reg and (group_of or any(c.swap or c.operand_sum or c.map_a or c.programs_per_sm > 1
+                                    for c in strategy.configs.values())):
+        raise NotImplementedError("contraction groups, swapped or mapped operands, operand sums and several programs "
+                                  "per SM need register accumulators")
+    # Operand sums a split-K kernel takes over, by contraction; no row kernel computes them.
+    sums: dict[str, registers.OperandSum] = {}
+    for c in contracts if reg else []:
+        cfg = strategy.configs.get(c.out)
+        if cfg is not None and cfg.operand_sum and (only is None or c.out in only):
+            s = registers.operand_sum(prog, registers.oriented(c, cfg.swap))
+            if s is not None and not any(s.op.out == x.op.out for x in sums.values()):
+                sums[c.out] = s
+    held = {v for s in sums.values() for v in s.covered}
+    # Column sums over a tile's rows that a row epilogue accumulates across its program's tiles, by contraction.
+    col_sums = {
+        c.out: registers.column_sums(prog, c)
+        for c in contracts
+        if reg and c.out in strategy.configs and strategy.configs[c.out].row_epilogue and (
+            only is None or c.out in only)
+    }
+    held |= {v for s in col_sums.values() for x in s for v in x.covered}
+    # Operands that only contractions which map them on chip read: nobody writes them to HBM.
+    maps_a = {
+        c.out: registers.oriented(c, strategy.configs[c.out].swap).lhs
+        for c in contracts
+        if reg and c.out in strategy.configs and strategy.configs[c.out].map_a
+    }
+    on_chip = {
+        v
+        for v in maps_a.values()
+        if v not in prog.outputs and all(isinstance(u, Contract) and maps_a.get(u.out) == v for u in prog.users(v))
+    }
+    # And the maps that lead only to them: the operand maps recompute those from the leaves.
+    for op in reversed(prog.ops):
+        users = prog.users(op.out)
+        if on_chip and isinstance(op, Map) and op.out not in prog.outputs and users and all(u.out in on_chip
+                                                                                            for u in users):
+            on_chip.add(op.out)
+    operands -= on_chip
+
     def rows_after(key: str) -> list:
         """A row kernel for the ops no kernel absorbed whose contractions are all done: deferred epilogues,
         multi-contraction maps, and reductions over inputs alone (prologue norms). Input-only maps that need no
         reduction are left to the tiles that use them, which recompute them."""
         rest = [
-            op for op in prog.ops if not isinstance(op, Contract) and op.out not in covered and op.out not in ridden
-            and near[op.out] <= done and (near[op.out] or op.out in fixed or op.out in operands)
+            op for op in prog.ops if not isinstance(op, Contract) and op.out not in covered | held | prog.remat
+            | on_chip and op.out not in ridden and near[op.out] <= done and (
+                near[op.out] or op.out in fixed or op.out in operands)
         ]
         # A map waits for the row kernel of its users that combine more contractions, not yet done.
         ready, wait = {op.out for op in rest}, set()
@@ -2105,7 +2168,7 @@ def lower(prog: Program, strategy: Strategy, limits: DeviceLimits = BLACKWELL_LI
             names = (f"torchtlx_next_k{len(launches)}", f"torchtlx_next_k{len(launches)}_combine")
             # Column sums take the partitioned realization; the row options tune the [m, n] walk only.
             cols = None if cfg.mode == "inductor" or _column_roles(prog, group, partials) is None else \
-                column_kernels(prog, group, row_stored, names, configs.row_defaults)
+                column_kernels(prog, group, row_stored, names, configs.row_defaults, ragged=reg)
             if cols:
                 launches.extend(cols)
             else:
@@ -2121,6 +2184,54 @@ def lower(prog: Program, strategy: Strategy, limits: DeviceLimits = BLACKWELL_LI
         if c.out in done:
             continue
         nxt = next((d for d in contracts if (c.out, d.out) in streamed), None)
+        if reg:
+            if nxt is not None:
+                raise NotImplementedError("register accumulators: STREAM and SLAB compose TMEM accumulators")
+            names = group_of.get(c.out, (c.out, ))
+            if only is not None and not set(names) & only:
+                continue
+            members, cfg = [x for x in contracts if x.out in names], strategy.configs[c.out]
+            if any(strategy.configs[x.out] != cfg for x in members) or \
+                    only is None and any(near[i] - done for x in members for i in x.inputs):
+                raise NotImplementedError("contractions of one kernel share a config and start from ready operands")
+            mine = {x.out: sums[x.out] for x in members if x.out in sums}
+            inside = {x.out for x in members}
+            for x in members:
+                inside |= {o.out for o in region(prog, x.out, cfg.row_epilogue, riders=cfg.split_k == 1)}
+                inside |= mine[x.out].covered if x.out in mine else set()
+                inside |= {v for s in col_sums.get(x.out, ()) for v in s.covered}
+            stored = []
+            for v in sorted(inside, key=order.index):
+                if v in prog.outputs:
+                    stored.append(v)
+                elif v in on_chip or not near[v] and v not in fixed and v not in operands:
+                    continue
+                elif any(u.out not in inside for u in prog.users(v)):
+                    stored.append(v)
+                    scratch.append(v)
+                    prog.input_layouts[v] = prog.values[v].axes
+            first, name = len(launches), f"torchtlx_next_k{len(launches)}"
+            cols = col_sums.get(c.out, [])
+            if any(p.out in stored for s in cols for p in s.pre):
+                raise NotImplementedError("a value only a column sum computes is read elsewhere")
+            if cols and len(members) > 1:
+                raise NotImplementedError("column sums of a contraction group")
+            launches.append(registers.reg_gemm(prog, members, cfg, stored, name, mine, cols))
+            if cols:
+                launches.append(registers.column_combine(prog, launches[-1], cols, stored, f"{name}_combine"))
+            if cfg.split_k > 1:
+                launches.append(
+                    registers.split_combine(prog, members, cfg, launches[-1], mine, stored, f"{name}_combine"))
+            done.update(x.out for x in members)
+            covered.update(inside)
+            rows_after(c.out)
+            for launch in launches[first:]:
+                launch.kernel.pdl = strategy.pdl
+                usage = launch.kernel.usage()
+                share = dataclasses.replace(limits, on_chip_bytes=limits.on_chip_bytes // cfg.programs_per_sm)
+                if not usage.fits(share):
+                    raise NotImplementedError(f"{launch.kernel.name} needs {usage}, over the on-chip budget")
+            continue
         if nxt is not None and (c.scales or nxt.scales):
             raise NotImplementedError("scaled contractions run as standalone GEMMs; STREAM and SLAB take 16-bit "
                                       "operands only")
@@ -2206,4 +2317,4 @@ def lower(prog: Program, strategy: Strategy, limits: DeviceLimits = BLACKWELL_LI
         launch.partition = dataclasses.replace(p, combine_kernel=consumer.kernel.name,
                                                downstream=row_ops.get(consumer.kernel.name, ()))
         launch.partition.check(launch, consumer)
-    return Lowered(prog, launches, scratch)
+    return Lowered(prog, launches, scratch, "sm90" if reg else "sm100")
