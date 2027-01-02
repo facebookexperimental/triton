@@ -62,6 +62,18 @@ def _sigmoid_approx(x):
 '''
 
 
+def header(arch: str) -> str:
+    """The module preamble: the launcher's guard and the roles the arch's kernels call."""
+    if arch == "sm100":
+        return _HEADER
+    guard, rest = _HEADER.split("from triton.tlx.ops.kernels.mm._sm100_core import", 1)
+    helpers = rest[rest.index("\n\n@triton.jit"):]
+    guard = guard.replace("sm_100", "sm_90").replace("cap[0] != 10", "cap != (9, 0)")
+    return (f"{guard}from triton.tlx.ops.kernels.mm._sm100_core import _compute_pid\n"
+            f"from triton.tlx.ops.kernels.mm._sm90_core import _consume_tile, _run_producer, _split_acc, "
+            f"_split_acc2\n{helpers}")
+
+
 def _shape(lowered: Lowered, v: str) -> tuple[int, ...]:
     prog = lowered.program
     if v in prog.output_shapes:
@@ -71,7 +83,7 @@ def _shape(lowered: Lowered, v: str) -> tuple[int, ...]:
 
 def render(lowered: Lowered) -> str:
     prog = lowered.program
-    parts = [_HEADER]
+    parts = [header(lowered.arch)]
     for launch in lowered.launches:
         parts.append(launch.kernel.render())
         parts.append("")
@@ -152,8 +164,8 @@ def load_plan(lowered: Lowered, source: str) -> Callable[..., Any]:
             setattr(module, f"_ext_{launch.kernel.name}", launch.kernel.build())
             continue
         text = launch.kernel.render()
-        key = hashlib.sha256(text.encode()).hexdigest()
+        key = lowered.arch + hashlib.sha256(text.encode()).hexdigest()
         if key not in _KERNELS:
-            _KERNELS[key] = load(f"{_HEADER}\n{text}\n")
+            _KERNELS[key] = load(f"{header(lowered.arch)}\n{text}\n")
         setattr(module, launch.kernel.name, getattr(_KERNELS[key], launch.kernel.name))
     return module.run
