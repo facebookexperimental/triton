@@ -12,23 +12,41 @@ import dataclasses
 import functools
 import types
 import unittest
+import unittest.mock
 
 import torch
 
 try:
     from triton.language.extra.tlx.inductor.torchtlx_next import (api, compose, configs, default_configs, inductor,
-                                                                  partition, rewrite, semantic, strategy, tiling)
+                                                                  partition, registers, rewrite, semantic, strategy,
+                                                                  tiling)
+    from triton.language.extra.tlx.inductor.torchtlx_next import lower as lowering
     from triton.language.extra.tlx.inductor.torchtlx_next.lower import (GemmConfig, RowConfig, Strategy, _axis_groups,
                                                                         epilogue_riders, lower, region)
     from triton.language.extra.tlx.inductor.torchtlx_next.emit import render
     from triton.language.extra.tlx.inductor.torchtlx_next.schedule import Channel, Task, Writer
     from triton.language.extra.tlx.inductor.torchtlx_next.storage import Buffer, Space
+    from triton.language.extra.tlx.hw import resources
 
     HAS_NEXT, _WHY = True, ""
 except ImportError as e:
     HAS_NEXT, _WHY = False, f"requires the TorchTLX Next package: {e}"
 
 aten = torch.ops.aten
+
+
+class _BlackwellDefault(unittest.TestCase):
+    """CPU tests of the default (sm_100) target: a visible Hopper GPU would select the sm_90 lowering."""
+
+    def setUp(self):
+        super().setUp()
+        target = default_configs.current_target()
+        if target.is_hopper:
+            no_device = dataclasses.replace(target, spec=None, capability=None, num_sms=148)
+            for module in (default_configs, lowering):
+                patcher = unittest.mock.patch.object(module, "current_target", lambda: no_device)
+                patcher.start()
+                self.addCleanup(patcher.stop)
 
 
 def _is_blackwell() -> bool:
@@ -255,7 +273,7 @@ def _rms_inputs(m=256, k=256, h=512, n=256):
 
 
 @unittest.skipUnless(HAS_NEXT, _WHY)
-class TestLowering(unittest.TestCase):
+class TestLowering(_BlackwellDefault):
 
     def _prog(self, m=256, k=512, h=256, n=512):
         return rewrite.canonicalize(semantic.trace(two_linear_addcmul, _chain_inputs(m, k, h, n)))
@@ -638,7 +656,7 @@ def _bias_grad_inputs(m, n=256, k=128, device="cpu"):
 
 
 @unittest.skipUnless(HAS_NEXT, _WHY)
-class TestSplitK(unittest.TestCase):
+class TestSplitK(_BlackwellDefault):
 
     def test_split_partials_feed_the_row_kernel(self):
         prog = rewrite.canonicalize(semantic.trace(linear_layernorm_linear_layernorm, _ln_inputs(m=256, k=1024)))
@@ -875,6 +893,13 @@ def swiglu_down(x, w_gate, w_up, w_down):
     return aten.mm.default(aten.mul.Tensor(aten.silu.default(gate), up), aten.t.default(w_down))
 
 
+def swiglu_saved(x, w_gate, w_up, w_down):
+    """``swiglu_down`` that also returns the two hidden values, as a training forward does."""
+    gate = aten.mm.default(x, aten.t.default(w_gate))
+    up = aten.mm.default(x, aten.t.default(w_up))
+    return gate, up, aten.mm.default(aten.mul.Tensor(aten.silu.default(gate), up), aten.t.default(w_down))
+
+
 def three_linear_sum(r, x1, x2, x3, w1, w2, w3):
     """bf16(r + x1 @ w1^T + x2 @ w2^T + x3 @ w3^T), each product rounded to bf16 (a QKV input-gradient sum)."""
     g = r
@@ -1079,7 +1104,7 @@ class TestFrontEnd(unittest.TestCase):
 
 
 @unittest.skipUnless(HAS_NEXT, _WHY)
-class TestAxisIdentity(unittest.TestCase):
+class TestAxisIdentity(_BlackwellDefault):
     """Axis identity, iteration domains and operand indexing are separate; equal extents do not merge axes."""
 
     def test_equal_extents_do_not_merge_unrelated_axes(self):
@@ -1164,7 +1189,7 @@ class TestSlab(unittest.TestCase):
 
 
 @unittest.skipUnless(HAS_NEXT, _WHY)
-class TestComposition(unittest.TestCase):
+class TestComposition(_BlackwellDefault):
     """STREAM and the standalone GEMM derived from GEMM instances (``compose``)."""
 
     _PAIRS = (("own", "own"), ("tlx_ops_collab", "own"), ("tlx_ops_collab", "tlx_ops_collab"))
@@ -1324,7 +1349,7 @@ class TestComposition(unittest.TestCase):
 
 
 @unittest.skipUnless(HAS_NEXT, _WHY)
-class TestConfigs(unittest.TestCase):
+class TestConfigs(_BlackwellDefault):
     """Configs: declarative policies and recipes that the core compiler interprets."""
 
     def _silu(self):
@@ -2495,6 +2520,304 @@ class TestScaledBlackwell(unittest.TestCase):
         ratio, why = api.check_outputs(plan(*xs, a), mx_se_block(*xs, a), [2e-2, 2e-2])
         self.assertLessEqual(ratio, 1.0, why)
         self.assertTrue(any(label.startswith("[approx_transcendentals") for label, _ in plan.timings))
+
+
+# ---------------------------------------------------------------------------
+# Register accumulators (sm_90).
+
+
+def _is_hopper() -> bool:
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
+
+
+def _f32(x):
+    return aten._to_copy.default(x, dtype=torch.float32)
+
+
+def _bf16(x):
+    return aten._to_copy.default(x, dtype=torch.bfloat16)
+
+
+def _erf_gelu(xf):
+    return aten.mul.Tensor(aten.mul.Tensor(xf, 0.5),
+                           aten.add.Tensor(aten.erf.default(aten.mul.Tensor(xf, 0.7071067811865476)), 1))
+
+
+def two_linear_gelu_residual(a, w1, b1, w2, b2):
+    """addmm (public) -> erf GELU -> addmm -> + the fp32 residual, whose bf16 rounding is the first operand."""
+    h = aten.addmm.default(b1, _bf16(a), aten.t.default(w1))
+    g = _bf16(_erf_gelu(_f32(h)))
+    return h, aten.add.Tensor(a, aten.addmm.default(b2, g, aten.t.default(w2)))
+
+
+def weight_and_bias_grad(dy, x):
+    """``dY^T @ X`` and ``sum(dY, 0)``: the reduction axis is the rows."""
+    db = aten.sum.dim_IntList(dy, [0], True, dtype=torch.float32)
+    return aten.mm.default(aten.t.default(dy), x), _bf16(aten.view.default(db, [dy.shape[1]]))
+
+
+def three_projection_grads_layer_norm(x, gamma, beta, dq, dk, dv, res, wq, wk, wv):
+    """Backward of LayerNorm -> three projections: three products summed onto a residual gradient, then LayerNorm's
+    backward with its gain and bias gradients; three weight gradients that share the normalized input."""
+    d = x.shape[-1]
+    xf = _f32(x)
+    var, mean = aten.var_mean.correction(xf, [1], correction=0, keepdim=True)
+    rstd = aten.rsqrt.default(aten.add.Tensor(var, 1e-5))
+    xhat = aten.mul.Tensor(aten.sub.Tensor(xf, mean), rstd)
+    a = _bf16(aten.add.Tensor(aten.mul.Tensor(xhat, gamma), beta))
+    g, grads = res, []
+    for dz, w in ((dq, wq), (dk, wk), (dv, wv)):
+        g = aten.add.Tensor(g, _f32(aten.mm.default(dz, w)))
+        grads += list(weight_and_bias_grad(dz, a))
+    gg = aten.mul.Tensor(g, gamma)
+    inner = aten.sub.Tensor(aten.sub.Tensor(aten.mul.Tensor(gg, d), aten.sum.dim_IntList(gg, [1], True)),
+                            aten.mul.Tensor(xhat, aten.sum.dim_IntList(aten.mul.Tensor(gg, xhat), [1], True)))
+    dx = _bf16(aten.mul.Tensor(aten.div.Tensor(rstd, d), inner))
+    return (dx, aten.sum.dim_IntList(aten.mul.Tensor(g, xhat), [0]), aten.sum.dim_IntList(g, [0]), *grads)
+
+
+def _reg_inputs(kind, m=1000, d=256, h=512, device="cpu"):
+    gen = torch.Generator().manual_seed(3)
+
+    def r(*shape, scale=1.0, dtype=torch.bfloat16):
+        return (torch.randn(*shape, generator=gen) * scale).to(dtype).to(device)
+
+    if kind == "ffn":
+        return (r(m, d, dtype=torch.float32), r(h, d, scale=d**-0.5), r(h,
+                                                                        scale=0.1), r(d, h,
+                                                                                      scale=h**-0.5), r(d, scale=0.1))
+    if kind == "wgrad":
+        return r(m, d, scale=0.1), r(m, h)
+    if kind == "swiglu":
+        return r(m, d), r(h, d, scale=d**-0.5), r(h, d, scale=d**-0.5), r(d, h, scale=h**-0.5)
+    f = torch.float32
+    return (r(m, d), 1 + r(d, scale=0.1, dtype=f), r(d, scale=0.1, dtype=f), *(r(m, d, scale=0.01) for _ in range(3)),
+            r(m, d, scale=0.01, dtype=f), *(r(d, d, scale=d**-0.5) for _ in range(3)))
+
+
+def _reg_program(fn, inputs, rewrites=()):
+    prog = rewrite.canonicalize(semantic.trace(fn, inputs))
+    for rule in rewrites:
+        (rw, ) = rule(prog)
+        prog = rw.program
+    return strategy.prepare(prog, SM90_LIMITS)
+
+
+SM90_LIMITS = None if not HAS_NEXT else resources.DeviceLimits.for_arch("sm90")
+
+
+@unittest.skipUnless(HAS_NEXT, _WHY)
+class TestRegisterAccumulators(unittest.TestCase):
+    """The sm_90 lowering without a device: ``limits`` without TMEM columns selects it."""
+
+    def _lower(self, prog, cfgs, groups=(), **kwargs):
+        return lower(prog, Strategy(cfgs, groups=groups), SM90_LIMITS, configs=default_configs.SM90, **kwargs)
+
+    def test_accumulator_is_not_a_channel(self):
+        prog = _reg_program(two_linear_gelu_residual, _reg_inputs("ffn"))
+        c1, c2 = prog.contracts()
+        low = self._lower(prog, {c.out: GemmConfig(128, 128, 64, 3, epi_slices=2) for c in (c1, c2)})
+        self.assertEqual(low.arch, "sm90")
+        kernels = [launch.kernel for launch in low.launches if launch.kernel.tasks]
+        self.assertEqual(len(kernels), 2)
+        for k in kernels:
+            self.assertEqual([b.space for b in k.buffers if b.name == "acc"], [Space.REG])
+            (ring, ) = [c for c in k.channels if c.name == "ring"]
+            # Two 64-row wgmma roles share a B tile and release its slot together.
+            self.assertEqual((ring.empty_arrivals, ring.pieces, ring.producer, ring.consumer), (2, 2, "load", "mma"))
+        src = render(low)
+        self.assertIn("cap != (9, 0)", src)
+        self.assertNotIn("tmem", src.replace("tmem_", ""))
+        # Both outputs of the first kernel leave it: the public hidden and the second GEMM's operand.
+        self.assertEqual(len([d for d in low.launches[1].descriptors if d.endswith("_desc")]), 4)
+
+    def test_operand_map_replaces_the_stored_operand(self):
+        prog = _reg_program(two_linear_gelu_residual, _reg_inputs("ffn"))
+        c1, c2 = prog.contracts()
+        m2 = registers.operand_map(prog, c2)
+        self.assertEqual(m2.leaves, (prog.outputs[0], ))
+        self.assertIn("erf", [op.fn for op in m2.ops])
+        self.assertEqual(registers.operand_map(prog, c1).leaves, ("a", ))
+        cfg = GemmConfig(128, 128, 64, 2, epi_slices=2, map_a=True, prefetch_epilogue=False)
+        low = self._lower(prog, {c1.out: cfg, c2.out: dataclasses.replace(cfg, block_n=256, epi_slices=4)})
+        # No kernel casts the residual, and neither mapped operand has an HBM buffer.
+        self.assertEqual(low.scratch, [])
+        self.assertEqual(len(low.launches), 2)
+
+    def test_operand_map_of_two_stored_values(self):
+        prog = _reg_program(swiglu_saved, _reg_inputs("swiglu"))
+        down = prog.contracts()[-1]
+        self.assertEqual(registers.operand_map(prog, down).leaves, tuple(prog.outputs[:2]))
+        first = GemmConfig(128, 128, 64, 2, epi_slices=2, prefetch_epilogue=False)
+        cfgs = {c.out: first for c in prog.contracts()}
+        low = self._lower(prog, {**cfgs, down.out: dataclasses.replace(first, map_a=True)})
+        # The gated product needs neither a kernel nor a buffer.
+        self.assertEqual((low.scratch, len(low.launches)), ([], 3))
+
+    def test_operand_sum_and_split_combine(self):
+        prog = _reg_program(weight_and_bias_grad, _reg_inputs("wgrad"))
+        (c, ) = prog.contracts()
+        cfg = GemmConfig(128, 128, 64, 3, epi_slices=2, split_k=4, prefetch_epilogue=False)
+        low = self._lower(prog, {c.out: dataclasses.replace(cfg, operand_sum=True)})
+        self.assertEqual([launch.kernel.name for launch in low.launches],
+                         ["torchtlx_next_k0", "torchtlx_next_k0_combine"])
+        self.assertEqual({p.extents for p in low.launches[0].partition.partials}, {(256, 512), (256, )})
+        # Without it the bias gradient reads dY again in its own kernels.
+        self.assertGreater(len(self._lower(prog, {c.out: cfg}).launches), 2)
+
+    def test_sum_contractions(self):
+        inputs = _reg_inputs("ln")
+        prog = rewrite.canonicalize(semantic.trace(three_projection_grads_layer_norm, inputs))
+        (rw, ) = rewrite.sum_contractions(prog)
+        self.assertEqual((rw.numerics, rw.guarantee),
+                         (rewrite.Numerics.ROUNDING_POINT_MOVED, rewrite.Guarantee.BOUNDED))
+        self.assertEqual(sorted(len(c.terms) for c in rw.program.contracts()), [0, 0, 0, 2])
+        for p in (rw.program, rewrite.rematerialize(rw.program)):
+            ratio, why = api.check_outputs(semantic.evaluate(p, inputs), three_projection_grads_layer_norm(*inputs),
+                                           api.output_tolerances(prog))
+            self.assertLessEqual(ratio, 1.0, why)
+
+    def test_sum_contractions_keeps_public_products(self):
+
+        def public_product(x, y, w1, w2):
+            p = aten.mm.default(x, w1)
+            return p, aten.add.Tensor(_f32(p), _f32(aten.mm.default(y, w2)))
+
+        t = torch.zeros(128, 128, dtype=torch.bfloat16)
+        self.assertEqual(rewrite.sum_contractions(rewrite.canonicalize(semantic.trace(public_product, (t, ) * 4))), [])
+
+    def test_row_epilogue_absorbs_layer_norm_backward(self):
+        prog = _reg_program(three_projection_grads_layer_norm, _reg_inputs("ln"), [rewrite.sum_contractions])
+        merged = next(c for c in prog.contracts() if c.terms)
+        weights = tuple(c.out for c in prog.contracts() if not c.terms)
+        self.assertEqual(strategy.groupings(prog, SM90_LIMITS, default_configs.SM90), [(), (weights, )])
+        row = GemmConfig(64, 256, 64, 3, epi_slices=4, row_epilogue=True, prefetch_epilogue=False, epilogue_store="ptr")
+        wgrad = GemmConfig(128, 128, 64, 3, epi_slices=2, split_k=4, prefetch_epilogue=False, operand_sum=True)
+        low = self._lower(prog, {merged.out: row, **dict.fromkeys(weights, wgrad)}, groups=(weights, ))
+        kernels = {launch.kernel.name: launch for launch in low.launches}
+        # The LayerNorm forward, the merged product with its column-sum combine, the weight gradients with theirs.
+        self.assertEqual(len(kernels), 5)
+        self.assertEqual(sum(launch.partition is not None for launch in low.launches), 2)
+        # Row vectors and the normalized input reach HBM; the fp32 [m, n] xhat does not.
+        wide = [v for v in low.scratch if len(low.program.values[v].axes) == 2]
+        self.assertEqual([low.program.values[v].dtype for v in wide], [torch.bfloat16])
+
+    def test_register_budget(self):
+        self.assertIsNotNone(registers.role_regs(2, 1, False, 256))
+        # A third warp group's share, or a second program, leaves no room for 128 accumulator registers per thread.
+        self.assertIsNone(registers.role_regs(2, 1, True, 256))
+        self.assertIsNone(registers.role_regs(1, 2, False, 256))
+        mma, tma = registers.role_regs(1, 2, False, 128)
+        self.assertLessEqual(2 * 128 * (mma + tma), registers.SM_REGS)
+
+    def test_rejections_name_the_reason(self):
+        prog = _reg_program(gemm_silu_gemm, _silu_inputs())
+        c1, c2 = prog.contracts()
+        cfgs = {c.out: GemmConfig(128, 128, 64, 3) for c in (c1, c2)}
+        with self.assertRaisesRegex(NotImplementedError, "STREAM and SLAB compose TMEM accumulators"):
+            lower(prog, Strategy(cfgs, {(c1.out, c2.out): tiling.ChainMode.STREAM}), SM90_LIMITS,
+                  configs=default_configs.SM90)
+        for change, why in (({"block_m":
+                              256}, "tile 256x128"), ({"mainloop":
+                                                       "tlx_ops_collab"}, "single CTAs"), ({"num_ctas":
+                                                                                            2}, "single CTAs")):
+            with self.assertRaisesRegex(NotImplementedError, why):
+                self._lower(prog, {**cfgs, c1.out: dataclasses.replace(cfgs[c1.out], **change)})
+        # The TMEM lowering has none of these mechanisms.
+        for change in ({"swap": True}, {"map_a": True}, {"programs_per_sm": 2}):
+            with self.assertRaisesRegex(NotImplementedError, "need register accumulators"):
+                lower(prog, Strategy({**cfgs, c1.out: dataclasses.replace(cfgs[c1.out], **change)}))
+
+    def test_search_space_lowers(self):
+        prog = _reg_program(two_linear_gelu_residual, _reg_inputs("ffn"))
+        found = strategy.candidates(prog, SM90_LIMITS, per_unit=4, configs=default_configs.SM90)
+        self.assertGreaterEqual(len(found), 8)
+        for c in found:
+            for launch in c.lowered.launches:
+                launch.kernel.render()
+
+
+@unittest.skipUnless(HAS_NEXT and _is_hopper(), _WHY or "requires a Hopper GPU")
+class TestHopper(unittest.TestCase):
+    """Generated sm_90 kernels against the ATen program run eagerly. M = 1000 leaves ragged m and k tiles."""
+
+    def _check(self, fn, kind, prog, cfgs, groups=(), **kwargs):
+        xs = _reg_inputs(kind, device="cuda")
+        plan = api.build(prog, Strategy(cfgs, groups=groups, **kwargs), configs=default_configs.SM90)
+        # Twice: a persistent kernel's ring phases must also hold for a second call.
+        for _ in range(2):
+            ratio, why = api.check_outputs(plan(*xs), fn(*xs), api.output_tolerances(prog))
+            self.assertLessEqual(ratio, 1.0, f"{why} {cfgs}")
+
+    def test_multiple_stored_outputs(self):
+        fn = two_linear_gelu_residual
+        prog = _reg_program(fn, _reg_inputs("ffn"))
+        c1, c2 = prog.contracts()
+        for bm, bn, slices, store, pre, pps in ((128, 128, 2, "ring", True, 1), (128, 256, 4, "ring", False, 1),
+                                                (64, 64, 1, "ptr", False, 4), (128, 64, 2, "ptr", False,
+                                                                               2), (64, 128, 4, "ring", True, 1)):
+            cfg = GemmConfig(bm, bn, 64, 2, epi_slices=slices, epilogue_store=store, prefetch_epilogue=pre,
+                             programs_per_sm=pps)
+            self._check(fn, "ffn", prog, {c1.out: cfg, c2.out: cfg}, pdl=pps == 1)
+
+    def test_mainloops_agree_on_a_ragged_last_group(self):
+        fn = two_linear_gelu_residual
+        prog = _reg_program(fn, _reg_inputs("ffn"))
+        c1, c2 = prog.contracts()
+        for bm, bn, slices, store, pre in ((128, 128, 2, "ring", True), (128, 256, 4, "ring", False), (64, 64, 1, "ptr",
+                                                                                                       False)):
+            for mainloop in ("own", "tlx_ops"):
+                cfg = GemmConfig(bm, bn, 64, 2, epi_slices=slices, epilogue_store=store, prefetch_epilogue=pre,
+                                 group_m=3, mainloop=mainloop)
+                self._check(fn, "ffn", prog, {c1.out: cfg, c2.out: cfg})
+
+    def test_mapped_operands(self):
+        fn = two_linear_gelu_residual
+        prog = _reg_program(fn, _reg_inputs("ffn"))
+        c1, c2 = prog.contracts()
+        for bm, bk in ((128, 64), (64, 128)):
+            # fp32 -> bf16 takes its own slot; the GELU rewrites the ring's.
+            self._check(
+                fn, "ffn", prog, {
+                    c1.out: GemmConfig(bm, 128, 64, 2, epi_slices=2, map_a=True), c2.out: GemmConfig(
+                        bm, 256, bk, 2, epi_slices=4, map_a=True, prefetch_epilogue=False)
+                })
+
+    def test_operand_map_of_two_values(self):
+        prog = _reg_program(swiglu_saved, _reg_inputs("swiglu"))
+        gate, up, down = prog.contracts()
+        for bm, bn, groups in ((128, 128, ()), (64, 256, ((gate.out, up.out), ))):
+            first = GemmConfig(128, 128, 64, 2, epi_slices=2, prefetch_epilogue=False)
+            last = GemmConfig(bm, bn, 64, 2, epi_slices=bn // 64, prefetch_epilogue=False, map_a=True)
+            self._check(swiglu_saved, "swiglu", prog, {gate.out: first, up.out: first, down.out: last}, groups)
+
+    def test_split_k_with_operand_sums(self):
+        fn = weight_and_bias_grad
+        prog = _reg_program(fn, _reg_inputs("wgrad"))
+        (c, ) = prog.contracts()
+        # 1000 rows are 16 steps of 64: 3 parts pad the last one, 16 have one step each.
+        for bm, bn, splits, swap in ((128, 256, 3, False), (64, 64, 8, False), (128, 128, 16, False), (128, 256, 4,
+                                                                                                       True)):
+            cfg = GemmConfig(bm, bn, 64, 3, epi_slices=max(1, bn // 64), split_k=splits, swap=swap,
+                             prefetch_epilogue=False, operand_sum=True)
+            self._check(fn, "wgrad", prog, {c.out: cfg})
+
+    def test_merged_products_row_epilogue_and_group(self):
+        fn = three_projection_grads_layer_norm
+        prog = _reg_program(fn, _reg_inputs("ln"), [rewrite.sum_contractions])
+        merged = next(c for c in prog.contracts() if c.terms)
+        weights = tuple(c.out for c in prog.contracts() if not c.terms)
+        for bm, store, groups in ((128, "ptr", (weights, )), (64, "ring", ()), (128, "ring", (weights, ))):
+            row = GemmConfig(bm, 256, 64, 2, epi_slices=4, row_epilogue=True, prefetch_epilogue=False,
+                             epilogue_store=store)
+            wgrad = GemmConfig(128, 128, 64, 3, epi_slices=2, split_k=4, prefetch_epilogue=False, operand_sum=True)
+            self._check(fn, "ln", prog, {merged.out: row, **dict.fromkeys(weights, wgrad)}, groups)
+
+    def test_compile_graph_searches_the_sm90_space(self):
+        xs = _reg_inputs("ffn", device="cuda")
+        plan = api.compose(two_linear_gelu_residual, xs, per_unit=2)
+        self.assertEqual((plan.lowered.arch, plan.configs.name, plan.oracle), ("sm90", "sm90", "aten-graph"))
+        self.assertIn("accumulator", plan.describe())
 
 
 if __name__ == "__main__":
