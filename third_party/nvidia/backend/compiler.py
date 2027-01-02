@@ -16,6 +16,7 @@ from triton._C.libtriton import ir, llvm, nvidia, passes, tlx
 from triton._instrumentation import instrument as _instrument, is_enabled
 from triton._utils import is_power_of_two
 from triton.backends.compiler import BaseBackend, GPUTarget, Language
+from triton.backends.nvidia import nvidia_llvm_codegen
 from triton.magnon.flags import apply_enabled as _compile_iq_apply_enabled
 from triton.runtime.errors import PTXASError, attach_shared_memory_breakdown
 from triton.tools.compile_trace import run_subprocess
@@ -474,6 +475,9 @@ class CUDAOptions:
 
 
 class CUDABackend(BaseBackend):
+    # The binding that runs every LLVM step after the MLIR translation for this
+    # target. HIPBackend uses amd_llvm_codegen.
+    llvm_codegen = nvidia_llvm_codegen
 
     @staticmethod
     def supports_target(target: GPUTarget):
@@ -1592,37 +1596,27 @@ class CUDABackend(BaseBackend):
             pm.run(mod, "make_llir.dump_ir_extract_di_local_variables")
 
         # LLVM-IR (MLIR) -> LLVM-IR (LLVM)
-        llvm.init_targets()
         context = llvm.context()
         if knobs.compilation.enable_asan:
             raise RuntimeError(
                 "Address Sanitizer Error: Address sanitizer is currently only supported on the AMD backend")
         llvm_mod = llvm.to_module(mod, context)
 
-        proc = sm_arch_from_capability(capability)
-        features = get_features(options, capability)
-        triple = 'nvptx64-nvidia-cuda'
-        flags = get_llvm_flags()
-        llvm.attach_datalayout(llvm_mod, triple, proc, features, flags, abi="shortptr")
-        if options.enable_reflect_ftz:
-            nvidia.set_nvvm_reflect_ftz(llvm_mod)
-
-        if options.extern_libs and nvidia.has_extern_deps(llvm_mod):
-            paths = [path for (name, path) in options.extern_libs]
-            llvm.link_extern_libs(llvm_mod, paths)
-
+        # Every LLVM step after the translation goes through this target's
+        # binding, nvidia_llvm_codegen (the core LLVM).
         # Opt in to LLVM SLP instead of the target-aware NVPTX vectorizer.
         use_slp_vectorizer = knobs.nvidia.use_slp_vectorizer or options.use_slp_vectorizer
-        llvm.optimize_module(
+        nvidia_llvm_codegen.optimize_nvptx(
             llvm_mod,
-            llvm.OPTIMIZE_O3,
-            # Same LLVM flags as make_ptx: compilations sharing a process only
-            # run in parallel while their flag sets are identical.
-            flags=flags,
+            sm_arch_from_capability(capability),
+            get_features(options, capability),
+            flags=get_llvm_flags(),
+            enable_reflect_ftz=options.enable_reflect_ftz,
+            extern_libs=[path for (name, path) in options.extern_libs] if options.extern_libs else [],
             disable_slp_vectorizer=(capability == 80) or (not use_slp_vectorizer),
-            expand_masked_div_rem=True,
             nvptx_compute_capability=0 if use_slp_vectorizer else capability,
-            enable_nvptx_tti=True,
+            # Add Triton and LLVM versions to the dumped IR.
+            add_version_info=knobs.compilation.dump_ir,
             merge_nvptx_assert_blocks=is_enabled(options, "consan"),
         )
 
@@ -1641,9 +1635,6 @@ class CUDABackend(BaseBackend):
         metadata["profile_scratch_align"] = src.get_int_attr("ttg.profile_scratch_memory_alignment") or 1
         attach_shared_memory_breakdown(src, metadata)
 
-        # Add Triton and LLVM versions to the dumped IR.
-        if knobs.compilation.dump_ir:
-            llvm.add_version_info(llvm_mod)
         ret = str(llvm_mod)
         del llvm_mod
         del context
@@ -1652,18 +1643,13 @@ class CUDABackend(BaseBackend):
     def make_ptx(self, src, metadata, opt, capability):
         ptx_version = get_ptx_version_from_options(opt, self.target.arch)
 
-        triple = "nvptx64-nvidia-cuda"
-
-        proc = sm_arch_from_capability(capability)
-        features = get_features(opt, capability)
         flags = get_llvm_flags()
         if opt.enable_nvptx_v2i32:
             flags.append("nvptx-v2i32")
-        canonicalize_gep = is_enabled(opt, "fpsan")
-        enable_fpsan = is_enabled(opt, "fpsan")
-        ret = llvm.translate_to_asm(src, triple, proc, features, flags, opt.enable_fp_fusion, False, canonicalize_gep,
-                                    sched4reg=opt.sched4reg, enable_fpsan=enable_fpsan, disable_lsr=opt.disable_lsr,
-                                    abi="shortptr")
+        ret = nvidia_llvm_codegen.compile_nvptx(src, sm_arch_from_capability(capability), get_features(opt, capability),
+                                                flags=flags, enable_fp_fusion=opt.enable_fp_fusion,
+                                                canonicalize_gep=is_enabled(opt, "fpsan"), sched4reg=opt.sched4reg,
+                                                enable_fpsan=is_enabled(opt, "fpsan"), disable_lsr=opt.disable_lsr)
         # Find kernel names (there should only be one)
         names = re.findall(r".visible .entry ([a-zA-Z_][a-zA-Z0-9_]*)", ret)
         assert len(names) == 1
