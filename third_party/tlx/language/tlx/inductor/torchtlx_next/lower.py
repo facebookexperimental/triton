@@ -2154,8 +2154,18 @@ def lower(prog: Program, strategy: Strategy, limits: DeviceLimits = BLACKWELL_LI
         if not rest:
             return []
         rest = _with_free_maps(prog, rest, near)
+        # Not stored, so every kernel that reads one computes it.
+        free = {
+            op.out
+            for op in rest
+            if isinstance(op, Map) and not near[op.out] and op.out not in fixed and op.out not in operands
+        }
         for group in _axis_groups(prog, rest):
             mine = {op.out for op in group}
+            for op in reversed(rest):
+                if op.out in mine:
+                    mine.update(i for i in op.inputs if i in free)
+            group = [op for op in rest if op.out in mine]
             row_stored = []
             for v in sorted(mine, key=order.index):
                 if not near[v] and v not in fixed and v not in operands:

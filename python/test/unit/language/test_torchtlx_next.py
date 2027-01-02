@@ -769,6 +769,20 @@ class TestSplitK(_BlackwellDefault):
         split = GemmConfig(128, 128, 64, 3, mainloop="tlx_ops_collab", split_k=2, prefetch_epilogue=False)
         self.assertIn("ROWS", lower(prog, Strategy({dgelu.out: split, dw.out: cfg})).launches[0].kernel.constexprs)
 
+    def test_reductions_over_two_axes_share_an_upcast(self):
+
+        def sums(x, w):
+            xf = aten._to_copy.default(x, dtype=torch.float32)
+            return aten.mm.default(x, w), aten.mean.dim(xf, [1], True), aten.sum.dim_IntList(xf, [0])
+
+        t = torch.zeros(4096, 256, dtype=torch.bfloat16)
+        prog = rewrite.canonicalize(semantic.trace(sums, (t, t[:256])))
+        (c, ) = prog.contracts()
+        low = lower(prog, Strategy({c.out: GemmConfig(128, 128, 64, 3)}))
+        held = {*low.program.inputs, *low.program.outputs, *low.scratch}
+        for launch in low.launches:
+            self.assertLessEqual({a for a in launch.args if a in low.program.values}, held)
+
     def test_column_sums_lower_as_partitioned_partials(self):
         prog = rewrite.canonicalize(semantic.trace(bias_grad_and_linear, _bias_grad_inputs(m=4096)))
         (c, ) = prog.contracts()
@@ -2654,6 +2668,38 @@ class TestRegisterAccumulators(unittest.TestCase):
         # The gated product needs neither a kernel nor a buffer.
         self.assertEqual((low.scratch, len(low.launches)), ([], 3))
 
+    def test_chain_edges_have_a_fixed_order(self):
+        prog = _reg_program(swiglu_saved, _reg_inputs("swiglu"))
+        found = [e.producer for e in tiling.chain_edges(prog)]
+        self.assertEqual((len(found), found), (2, sorted(found)))
+
+    def test_mapped_operand_sum_skips_the_padded_rows(self):
+
+        def grads(z, x):
+            a = _bf16(aten.sigmoid.default(z))
+            return aten.mm.default(aten.t.default(a), x), aten.sum.dim_IntList(a, [0], False, dtype=torch.float32)
+
+        # 1000 rows are 15.6 steps of 64, and sigmoid(0) is not 0.
+        prog = _reg_program(grads, (torch.zeros(1000, 256), torch.zeros(1000, 128, dtype=torch.bfloat16)))
+        (c, ) = prog.contracts()
+        cfg = GemmConfig(128, 128, 64, 3, epi_slices=2, split_k=4, prefetch_epilogue=False, map_a=True,
+                         operand_sum=True)
+        (body, ) = [k for k in (x.kernel.render() for x in self._lower(prog, {c.out: cfg}).launches) if "a_sum +=" in k]
+        self.assertIn("a_valid = tl.where((k0 + kt * BK + tl.arange(0, BK) < 1000)[:, None]", body)
+        self.assertRegex(body, r"tlx.local_store\(a_mapped\[.*\], a_valid\)")
+        self.assertIn("a_sum += a_valid.to(tl.float32)", body)
+
+        def product(z, x):
+            return aten.mm.default(_bf16(aten.rsqrt.default(z)), x)
+
+        # rsqrt(0) * 0 is NaN even when no operand sum is requested.
+        prog = _reg_program(product, (torch.ones(128, 1000), torch.zeros(1000, 128, dtype=torch.bfloat16)))
+        (c, ) = prog.contracts()
+        plain = dataclasses.replace(cfg, split_k=1, operand_sum=False)
+        body = self._lower(prog, {c.out: plain}).launches[0].kernel.render()
+        self.assertIn("a_valid = tl.where((kt * BK + tl.arange(0, BK) < 1000)[None, :]", body)
+        self.assertRegex(body, r"tlx.local_store\(a_mapped\[.*\], a_valid\)")
+
     def test_operand_sum_and_split_combine(self):
         prog = _reg_program(weight_and_bias_grad, _reg_inputs("wgrad"))
         (c, ) = prog.contracts()
@@ -2676,6 +2722,15 @@ class TestRegisterAccumulators(unittest.TestCase):
             ratio, why = api.check_outputs(semantic.evaluate(p, inputs), three_projection_grads_layer_norm(*inputs),
                                            api.output_tolerances(prog))
             self.assertLessEqual(ratio, 1.0, why)
+
+    def test_sum_contractions_leaves_a_product_added_to_itself(self):
+
+        def doubled(a, b, c, d):
+            y = _f32(aten.mm.default(a, b))
+            return aten.add.Tensor(aten.add.Tensor(y, y), _f32(aten.mm.default(c, d)))
+
+        t = torch.zeros(128, 128, dtype=torch.bfloat16)
+        self.assertEqual(rewrite.sum_contractions(rewrite.canonicalize(semantic.trace(doubled, (t, ) * 4))), [])
 
     def test_sum_contractions_keeps_public_products(self):
 

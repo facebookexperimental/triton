@@ -97,7 +97,7 @@ def chain_edges(prog: Program) -> list[ChainEdge]:
             sources = {i for o in ops for i in prog.producer(o).inputs if i in contracts}
             if operand in contracts:
                 sources.add(operand)
-            for p in sources:
+            for p in sorted(sources):  # a set: its order changes from process to process
                 if roles.k not in prog.values[p].axes:
                     continue
                 between = tuple(o for o in ops if o != p)
