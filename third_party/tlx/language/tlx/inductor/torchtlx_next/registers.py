@@ -574,7 +574,12 @@ def reg_gemm(prog: Program, group: list[Contract], cfg: GemmConfig, stored: list
                 w('tlx.fence("async_shared")')
             w(f"acc = tlx.async_dot({f'tlx.local_trans({src})' if a.trans else src}, {b.mma(slot)}, acc)")
             if sums:
-                w(f"a_sum += {tile}.to(tl.float32)")
+                value = f"{tile}.to(tl.float32)"
+                if amap and steps * splits * bk > k:
+                    # TMA fills the K tail with zeros, which the map may turn into something else.
+                    at = f"({k_at} + tl.arange(0, BK) < {k})" + ("[:, None]" if a.trans else "[None, :]")
+                    value = f"tl.where({at}, {value}, 0.0)"
+                w(f"a_sum += {value}")
             w("acc = tlx.async_dot_wait(1, acc)")
             with w.block("if kt > 0:"):
                 ring.release(w, f"(it * STEPS + kt - 1) % {stages}")

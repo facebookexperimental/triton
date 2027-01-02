@@ -119,6 +119,8 @@ def _next_region_out(name: str, inputs: list[torch.Tensor], outs: list[torch.Ten
     """Runs the plan; called by the code Inductor generates."""
     *saved, out = outs
     rows = inputs[0].shape[0]
+    # TMA needs 16-byte alignment, which a view into a larger buffer may not have.
+    inputs = [x.clone(memory_format=torch.contiguous_format) if x.data_ptr() % 16 else x for x in inputs]
     if out.dim() == 3 and out.stride(0) != out.shape[1] * out.stride(1):
         _plan(name, rows, out.shape[1])(*inputs, *saved, out)
     else:
