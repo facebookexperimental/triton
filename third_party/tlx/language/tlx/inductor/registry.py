@@ -106,6 +106,7 @@ from .reduction_epilogue import install as install_reduction_epilogue
 from .scheduling.local_buffer_retention import (
     create_kernel_choices as _tlx_create_kernel_choices_impl, )
 from .sdpa_to_flex import register_sdpa_to_flex
+from .passes.next_regions import register_next_regions
 from .passes.stacked_gelu import register_stacked_gelu
 
 try:
@@ -4959,6 +4960,9 @@ register_conv1d_to_mm()
 
 # Fuse sm90 LayerNorm backwards with their gradient terms and dgrads (post-grad pattern).
 register_layernorm_bwd()
+
+# Run regions with a pinned TorchTLX Next plan on it (post-grad pattern, off by default).
+register_next_regions()
 
 # Stack GELU inputs, not outputs, in front of batch-linear bmms (post-grad pattern).
 register_stacked_gelu()
