@@ -17,9 +17,9 @@ import unittest.mock
 import torch
 
 try:
-    from triton.language.extra.tlx.inductor.torchtlx_next import (api, compose, configs, default_configs, inductor,
-                                                                  partition, registers, rewrite, semantic, strategy,
-                                                                  tiling)
+    from triton.language.extra.tlx.inductor.torchtlx_next import (api, compose, configs, default_configs, emit,
+                                                                  inductor, partition, registers, rewrite, semantic,
+                                                                  strategy, tiling)
     from triton.language.extra.tlx.inductor.torchtlx_next import lower as lowering
     from triton.language.extra.tlx.inductor.torchtlx_next.lower import (GemmConfig, RowConfig, Strategy, _axis_groups,
                                                                         epilogue_riders, lower, region)
@@ -782,6 +782,14 @@ class TestSplitK(_BlackwellDefault):
         held = {*low.program.inputs, *low.program.outputs, *low.scratch}
         for launch in low.launches:
             self.assertLessEqual({a for a in launch.args if a in low.program.values}, held)
+
+    def test_a_launcher_without_its_kernels_is_complete(self):
+        prog = rewrite.canonicalize(semantic.trace(bias_grad_and_linear, _bias_grad_inputs(m=384)))
+        (c, ) = prog.contracts()
+        low = lower(prog, Strategy({c.out: GemmConfig(64, 128, 64, 3)}))
+        run = emit.load_plan(low, render(low), keep=False)
+        missing = {n for n in run.__code__.co_names if n.startswith("_") and n not in run.__globals__}
+        self.assertEqual(missing, set())
 
     def test_column_sums_lower_as_partitioned_partials(self):
         prog = rewrite.canonicalize(semantic.trace(bias_grad_and_linear, _bias_grad_inputs(m=4096)))
@@ -2667,6 +2675,16 @@ class TestRegisterAccumulators(unittest.TestCase):
         low = self._lower(prog, {**cfgs, down.out: dataclasses.replace(first, map_a=True)})
         # The gated product needs neither a kernel nor a buffer.
         self.assertEqual((low.scratch, len(low.launches)), ([], 3))
+
+    def test_column_sums_have_constant_row_counts(self):
+        # Only gfx950 passes them as arguments; here the walk is a loop of constant length.
+        prog = _reg_program(weight_and_bias_grad, _reg_inputs("wgrad"))
+        (c, ) = prog.contracts()
+        with unittest.mock.patch.object(lowering.gfx950, "is_target", lambda: False):
+            low = self._lower(prog, {c.out: GemmConfig(128, 128, 64, 3, epi_slices=2)})
+        cols = low.launches[0].kernel
+        self.assertIn("rmask = rows < 1000", cols.body.text())
+        self.assertNotIn("STEPS", cols.body.text())
 
     def test_chain_edges_have_a_fixed_order(self):
         prog = _reg_program(swiglu_saved, _reg_inputs("swiglu"))

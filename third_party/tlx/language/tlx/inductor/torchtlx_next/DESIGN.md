@@ -9,7 +9,7 @@ own roles where they fit. This document states what the code does and what was m
 Contents: 1 motivation; 2 architecture; 3 boundary with Inductor; 4 reuse matrix; 5 computation view; 6
 HW-first decomposition, composition and mapping; 7 tlx.ops component contracts; 8 Core and Configs; 9
 walkthroughs; 10 partitions; 11 Configs-only experiments; 12 evidence; 13 limitations; 14
-sm_90.
+sm_90; 15 gfx950 and collectives.
 
 ## 1. Motivation and the three pillars
 
@@ -60,7 +60,7 @@ The prototype is not an attempt to be independent of Inductor (section 3).
 Modules: `semantic` (computation view), `rewrite`, `tiling` (axis roles, chain edges), `partition`,
 `storage`, `schedule` (Channel, Task, KernelIR, ExternalKernel), `compose` (mechanisms), `lower` (policies,
 legality, row kernels), `strategy` (candidate spaces, cost, search), `inductor` (row units realized by
-Inductor), `emit`, `api`; `configs` (schemas), `default_configs` (built-in knowledge); `reference`
+Inductor), `emit`, `api`; `gfx950`, `gfx950_roles`, `row_block` and `comm` (section 15); `configs` (schemas), `default_configs` (built-in knowledge); `reference`
 (hand-wired kernels kept only for A/A).
 
 ## 3. Ownership boundary with Inductor
@@ -70,6 +70,10 @@ Inductor), `emit`, `api`; `configs` (schemas), `default_configs` (built-in knowl
   multi-contraction subgraphs and lowers each to one extern kernel that runs a plan with a pinned `Strategy`;
   nothing is searched at compile time. Dynamo, AOTAutograd, dynamic shapes, graph-level scheduling, output
   allocation (`Program.out_args`, `row_splits`) and the runtime stay in PT2.
+- `passes/next_autofuse.py` (gfx950, off by default) needs no known subgraph: it cuts the post-grad graph into convex
+  regions of modeled ops, searches a plan for each and races it, in turns, against Inductor's own code for the region.
+  A winner becomes one call that carries the region's ATen source; a loser, or a region Next cannot run, stays in the
+  graph as it was. Coverage grows with the front end, not with patterns (section 15.4).
 - TorchTLX Next owns: the decomposition of a multi-contraction region (chain modes, partitions, where a
   reduction completes), the composition of warp-specialized kernels, their physical mapping (CTA pairs,
   storage spaces, ring depths), and the joint search over those choices.
@@ -766,3 +770,201 @@ D = 256): two-layer GELU MLP with residual 1.52-1.53x, its backward 1.40x, three
 LayerNorm backward plus three weight gradients 1.77-1.82x, one weight and bias gradient 1.56-1.87x, LayerNorm
 plus three projections 1.24-1.28x, SwiGLU MLP 1.40x. The kernels are bound by HBM, so the gain is the number of
 [m, n] passes a plan removes; costly maps (erf, exp) bind next, on the 4 or 8 warps that also issue the MMAs.
+
+## 15. gfx950: roles are programs, exchanges are ops
+
+The same Program and search on AMD CDNA4 (MI350X), plus one new op kind: a collective. The numbers are from
+one node of eight GPUs; the timer is described at the end of the section.
+
+### 15.1 What carries over and what does not
+
+| sm_100 mechanism | gfx950 |
+|---|---|
+| Warp-specialized roles, channels in SMEM | None: a workgroup runs one instruction stream. Concurrency inside a tile is asynchronous direct-to-LDS loads (tlx.ops' `matmul_tile`); concurrency between tasks is *programs* of one launch |
+| STREAM / SLAB chains, CTA pairs, PDL | Absent. Every value between two contractions goes through HBM |
+| Tile epilogue, row epilogue, split-K `Partial`, row and column kernels | Same mechanisms, on register accumulators |
+| Contraction realizations | `gfx950_lds` (256 x 256 LDS tile), `gfx950_reg` (register tile), `extern_tlx`, `extern_aten` (hipBLASLt): whole-kernel GEMMs are ordinary candidates, and win where nothing fuses |
+
+Because most boundaries are in HBM, a Program is cut into **islands** of at most one contraction (`comm.islands`). Each is
+an ordinary Program: it gets its own rewrite and strategy, and equal islands (after renaming by position) are tuned
+once. Search time follows the number of *distinct* islands, not the depth of the model.
+
+The exception is a **row block** (`row_block.py`), the target's own way to keep an intermediate on chip. When rows are
+short and right operands are small, the row axis cuts the whole Program: one program loads a block of rows, normalizes,
+projects, activates, projects back and stores. A left tile stays in LDS, once for every contraction that reads it (Q, K
+and V share one); right operands stream from L2. Nothing between the operations touches HBM. On 1.15M rows of 256
+columns (**verified**, Inductor -> row block): up projection + GELU + down projection + residual 2.8 -> 2.1 ms;
+LayerNorm + three projections 1.51 -> 1.39 ms. Outputs are stored as soon as they exist: held to the end they spilled
+registers (5.0 ms).
+
+Three more choices the target added to the search (**verified**):
+- **Operand packing** (`gfx950.lds_packed`): direct-to-LDS loads need contiguous K. A small operand with the wrong
+  layout gets a K-contiguous copy before the launch. On a LayerNorm-backward region this admits the LDS tile, which
+  then also completes the row sums: 830 -> 605 us.
+- **Whole-row register tiles**: 8 waves hold an 8192-column row; norm -> residual -> norm reads HBM once, not three
+  times (15 -> 7 us at 32 rows).
+- **Proved unary forms** (`rewrite.verified_unary`): a chain of maps of one bf16 value has only 65536 inputs. Its table
+  is compared with the target's cheap forms (GELU, GELU', SiLU, sigmoid) on *every* input, against an error limit
+  derived from the chain itself (one unit in the last place of input or output, or the fp32 rounding noise of the chain
+  as written). The chain is recognized by its values, not by its spelling. `Guarantee.EXHAUSTIVE`.
+
+Fusion benchmark cases (`python/test/torchtlx_benchmark/gfx950_*`), one GPU, wall time in us (**verified**):
+
+| Case | Shape | Inductor | with TLX templates | Next | vs Inductor |
+|---|---|---|---|---|---|
+| addmm + GELU | 1319440 x 256 x 512 | 1518 | 1300 | 931 | 1.63x |
+| addmm + GELU | 4202342 x 256 x 512 | 6303 | 7186 | 3661 | 1.72x |
+| addmm + residual | 1319440 x 512 x 256 | 817 | 660 | 654 | 1.25x |
+| LayerNorm backward | 1319440 x 256 x 256 | 843 | 842 | 605 | 1.39x |
+| GELU backward | 1319440 x 256 x 512 | 1583 | 1542 | 972 | 1.63x |
+| GELU + weight gradient | 256 x 1319440 x 512 | 1287 | 1285 | 1048 | 1.23x |
+| GEMM + LayerNorm | 2032 x 2560 x 2560 | 51.0 | 51.1 | 42.1 | 1.21x |
+| GEMM + RMSNorm | 677 x 8192 x 4096 | 72.2 | 72.2 | 72.4 | 1.00x |
+| weight + bias gradient | 256 x 1319440 x 256 | 424 | 437 | 429 | 0.99x |
+
+A production forward region (LayerNorm, three projections, attention, residual, GELU MLP; 1.15M rows, symbolic) goes from
+8.59 to 7.54 ms of device time (1.14x; wall 8.62 -> 7.79 ms) without a pattern for it; attention, 3.5 ms, is outside. In
+its backward no region won, and the graph is left as it was.
+
+### 15.2 A collective is a reduction or an operand
+
+`Exchange` is the fourth op kind. It needs no new idea in the lowering, because each half of it is something the
+compiler already has:
+- **reduce-scatter** is a contraction's output summed over parts that other ranks wrote: a `Partial` whose workspace is
+  the peers' memory (`RemotePartial`). The combine step can therefore run inside the row kernel that consumes it.
+- **all-gather** is a contraction's A operand of which most rows arrive while the kernel runs.
+- **all-reduce** is one after the other, so which form to use is a rewrite, not a kernel.
+
+Each exchange picks a realization (`EdgeConfig`), measured on the whole plan:
+
+| Mode | Realization | Wins at |
+|---|---|---|
+| `separate` | the tlx.ops collective between two kernels | few rows; all-reduce |
+| `epilogue` | the next row kernel sums the peers' parts itself | no measured case (see 15.5) |
+| `pipelined` | one launch: the lowest program ids move data, the others compute tiles; flags in uncached memory say which tiles are ready | sharded streams from about 2048 rows |
+
+A pipelined exchange has two more choices. `group_m` is how many row tiles share a "data is here" flag: with one, a
+GEMM tile starts early and then waits for its last rows. `by_tile` sends a reduce-scatter tile when the GEMM finishes
+it, in place of waiting for whole rows of tiles. One pipelined all-gather can feed several GEMMs (separate Q, K, V, gate
+and up projections), all in one launch; when the epilogue of one reads another's output (`silu(gate) * up`), it waits for
+that tile's own flag.
+
+**Forward progress needs enough compute units**: a role waits only for programs that were dispatched before it, or that
+never wait, but each rank also waits for its peers, and a waiting program keeps its compute unit. With 32 programs that
+move data a pipelined reduce-scatter hangs on 40 compute units and runs on 64 (**verified**; an MI350X has 256), so
+`comm._check_edge` offers it from 64 units and two per such program. A mask that hides units from a process is not seen.
+
+**Counters may wrap**: flags and epochs are int32 and only grow, so waits compare differences. One plan runs on one stream
+at a time; `CommRuntime.claim` waits for all work when the stream or the plan changes.
+
+### 15.3 Tensor parallel to sequence parallel, automatically
+
+Tensor-parallel layers end each sublayer with an all-reduce, after which every rank runs the same norm and residual on
+the same rows. `owner_computes` (inside a Program) and `next_autofuse.shard_rows` (on a whole post-grad graph) give each
+row one owner: reduce-scatter, row ops on `1 / ranks` of the rows, all-gather only of what a contraction reads. The
+bytes moved are the same; what is gained is that both halves can now overlap a GEMM. The rewrite is exact only if all
+ranks hold the same stream and the same row-op operands, in every call. `next_autofuse._unproven` proves what it can: the
+result of an all-reduce or all-gather is equal everywhere, and so is what equal values give without random numbers. The
+graph inputs that remain (token ids, norm weights) are compared in full at the first call, which raises if they differ.
+**Later calls are not compared**: ranks that drift apart get a wrong result without an error, unless
+`TORCHINDUCTOR_TLX_NEXT_CHECK_RANKS=1` compares every call. `shard_rows` is therefore a separate flag, off by default.
+
+Eight layers of a tensor-parallel decoder on eight GPUs (hidden 8192, 64 query and 8 key/value heads, gated attention,
+SwiGLU, synthetic weights, a layer written for this test), us per layer (**verified**; medians of four rounds, which
+agree within about 2% from 1024 tokens up):
+
+| Tokens | Inductor + RCCL | hand-written tlx.ops | Next, regions only | Next, rows sharded | sharded vs Inductor |
+|---|---|---|---|---|---|
+| 512 | 401.5 | 643.6 | 397.9 | (gate) 398.0 | 1.01x |
+| 1024 | 598.3 | 666.2 | 512.2 | (gate) 512.1 | 1.17x |
+| 2048 | 984.4 | 868.1 | 889.0 | 816.6 | 1.21x |
+| 4096 | 1719.7 | 1647.5 | 1621.2 | 1468.5 | 1.17x |
+| 8192 | 3326.6 | 3163.5 | 3229.7 | 2627.7 | 1.27x |
+
+The rewrite was off below 256 rows per rank for this table, because at 128 rows it lost 20%. With fewer programs in the
+collectives and cheaper launches that is gone: 64 rows tie and 128 win 13%, so the limit is now 64. Up to 512 tokens the
+host limits every arm. "Regions only" moves by 2 to 4% between runs, because the search picks among near-ties; it does
+not reliably beat hand-written ops at 2048 and 8192 tokens. At 256 tokens the timings are too noisy to compare.
+
+**A whole model.** Prefill of a dense 52-layer decoder on eight GPUs, real weights, ordinary PyTorch code (separate
+projections, `scaled_dot_product_attention`, sliding-window and global layers), ms (**verified**; medians of three
+processes, five at 2048 tokens, each with a search from zero; processes that another GPU client stalled were replaced).
+Stock is the faster of the tensor-parallel and sequence-parallel form with Inductor and RCCL. The
+hand-written version is sequence parallel with hand-fused GEMM + exchange kernels, and uses the same
+`flash_attn_window` and collectives as Next.
+
+| Tokens | Best stock | Hand-written | Next | vs stock | vs hand-written |
+|---|---|---|---|---|---|
+| 512 | 27.1 | 26.6 | 24.0 | 1.12-1.15x | 1.09-1.21x |
+| 1024 | 32.8 | 33.9 | 27.2 | 1.14-1.22x | 1.17-1.27x |
+| 2048 | 48.7 | 34.2 | 34.0 | 1.38-1.44x | 0.97-1.01x |
+| 4096 | 84.0 | 54.5 | 52.0 | 1.56-1.62x | 1.01-1.05x |
+| 8192 | 151.5 | 92.4 | 87.7 | 1.72-1.73x | 1.05-1.06x |
+| 16384 | 321.9 | 168.2 | 166.2 | 1.93-1.95x | 1.01-1.02x |
+
+At 8192 tokens the attention kernel saves 18 ms, generated kernels without overlap 14 ms, and overlap 32 ms. On two
+texts of 32.7k tokens at 2048 to 16384 tokens, perplexity is at most 0.041% above the hand-written version and 0.067%
+above stock. The first compile at one token count takes 3 to 11 minutes.
+
+At 2048 tokens Next ties with the hand-written version. Each call of a compiled module first checks Dynamo's guards, 1.4
+to 1.9 ms here for Next, and much the same for stock; the hand-written version compiles small functions: under 0.1 ms. With
+`torch.compiler.set_stance(skip_guard_eval_unsafe=True)` for every arm, Next is 2 to 6% faster than it. Runs that replay
+the picks of one search agree within 1%; new searches spread by up to 5%, and the cause of the rest is not known.
+
+### 15.4 Regions in Inductor
+
+`next_autofuse` needs no pattern. Four rules came out of regions that won their race and lost in the model:
+- **Same opponent.** Inductor's code for the region is compiled under the caller's `tlx_mode`, with only the caller's
+  symbolic sizes symbolic. With every size symbolic it picked a reduction kernel 2.5x slower than in the model, and the
+  race showed gains that did not exist.
+- **Host time counts.** A race compares the sum of device time and enqueue time: which of them limits a call depends on
+  the graph around it. With the larger of the two, a decoder at 512 tokens won every race and lost 8% as a whole.
+  Triton's fast launch path is lost by a kernel that reads a module global and by an argument that is a Tensor subclass
+  (`nn.Parameter`), 10 to 20 us per launch each; generated launchers avoid both.
+- **A cut has a price.** A region is raced while the graph compiles, and a loser stays in the graph uncut. Regions with
+  collectives need all ranks in the race and are raced at their first call.
+- **Symbolic rows.** The strategy is searched once. For a new row count the Program is resized and lowered again (about
+  3 ms); row counts are kernel arguments, so after a few variants no kernel is compiled.
+
+- **A gather's readers stay together.** A product of a gather's rows and a weight joins the gather's region even if its
+  result is used much later, as an attention gate is. Otherwise the gathered rows leave the region, and an overlapped
+  gather, whose buffer peers read and the next call reuses, is refused.
+- **Column ranges are read in place.** A slice of a packed projection is a strided operand, not a copy.
+
+Attention is not generated. `passes/next_attention.py` gives `scaled_dot_product_attention` to
+`tlx.ops.flash_attn_window` when that is faster. It undoes the K/V expansion of grouped heads, recognizes a sliding
+window by *evaluating* a mask that depends on no input, and has the kernel write rows first, so nothing is copied before
+the output projection.
+
+### 15.5 What did not win
+
+- **Row kernels that read the peers' parts** (`epilogue`) lost to a separate collective in every measured case at 8192
+  columns: a row's program sits on one compute unit and cannot pull eight peers' rows as fast as one-wave programs
+  spread over all of them. (tlx.ops' hand-fused kernel has the same finding.) The mode stays, as the second half of
+  `pipelined`.
+- **One launch for the whole boundary** (GEMM, reduce-scatter, row ops, all-gather, GEMM) was correct but slower than
+  two (1039 vs 919 us at 8192 rows): the second GEMM's tiles wait in dispatch order behind row programs.
+- **Pipelining at few rows**: at 2048 rows the reduce-scatter stays separate, at 32 rows both do.
+- **Sharding a single block** that must return the full stream wins 3% only; the gain comes from a stream that stays
+  sharded through many layers.
+- **One-row batches** are not modeled: the front end drops size-1 axes, and an exchange needs its row axis.
+
+### 15.6 Checking and timing
+
+- A failure costs a candidate, on every rank (`comm.together`): a rank that raised alone would leave the others in the next
+  collective. All kernels of a plan are compiled, and its operands checked, before the first launch. Not covered: a rank
+  that dies while a peer's GPU already waits for it.
+- Outputs start as NaN. Without that, a kernel that computed half of the rows passed, because `torch.empty` returned the
+  memory that had held the reference.
+- Tolerances follow the data. Sums that cancel amplify BF16 rounding, so on real weights a correct plan can be further
+  off than a fixed 2%. The reference is rerun eight times with every BF16 value moved by one rounding, and what that
+  moves widens the limit per row, to at most four times the base (`api.measured_tolerances`). With one run, the check
+  rejected correct plans now and then, and a region then silently kept stock code.
+- A plan with exchanges is called back to back on different inputs, since its buffers and flags are reused: a read that
+  is not ordered after its write returns the previous call's data.
+- Past 2**31 elements an operand needs 64-bit offsets; a GELU output of 4.2M x 512 overflowed. The reference check
+  rejected every such candidate. A resized plan has no reference, so the width follows from the sizes at lowering.
+- Every exchange has its own epoch counter. Two launches that shared one hung.
+- Collectives on a shared host can stall for tens of seconds, in slices of about 0.8 ms per call, tlx.ops' own
+  included. Such numbers can look steady. `comm.bench_ms` accepts a round only between two runs of a small collective
+  at full speed. If no round of a race counts, the region stays with Inductor.
