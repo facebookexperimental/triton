@@ -58,10 +58,12 @@ class Contract:
     reduce_axes: tuple[str, ...]
     scales: tuple[str, str] | None = None
     scale_format: str = ""
+    # Further products added into the same accumulator, each (lhs, rhs, its own reduction axis).
+    terms: tuple[tuple[str, str, str], ...] = ()
 
     @property
     def inputs(self) -> tuple[str, ...]:
-        return (self.lhs, self.rhs) + (self.scales or ())
+        return (self.lhs, self.rhs) + (self.scales or ()) + tuple(v for t in self.terms for v in t[:2])
 
 
 @dataclasses.dataclass(frozen=True)
@@ -110,6 +112,9 @@ class Program:
     input_shapes: dict[str, tuple[int, ...]] = dataclasses.field(default_factory=dict)
     # Input views: a leaf value (listed in ``inputs``) that reads another input's storage under its own axes.
     views: dict[str, str] = dataclasses.field(default_factory=dict)
+    # Maps every tile that uses them recomputes although they depend on a reduction: their leaves are inputs and
+    # row vectors (``rewrite.rematerialize``). Empty: such values are read from HBM.
+    remat: set[str] = dataclasses.field(default_factory=set)
 
     @property
     def signature(self) -> list[str]:
@@ -155,7 +160,8 @@ class Program:
             v = self.values[op.out]
             head = f"{op.out}[{','.join(v.axes)}] {v.dtype} = "
             if isinstance(op, Contract):
-                lines.append(head + f"contract({op.lhs}, {op.rhs}; sum {','.join(op.reduce_axes)})")
+                more = "".join(f" + ({a}, {b}; sum {k})" for a, b, k in op.terms)
+                lines.append(head + f"contract({op.lhs}, {op.rhs}; sum {','.join(op.reduce_axes)}){more}")
             elif isinstance(op, Map):
                 lines.append(head + f"{op.fn}({', '.join(map(str, op.args))})")
             else:
@@ -824,6 +830,9 @@ def run_ops(prog: Program, ops: Sequence[Op], env: dict[str, torch.Tensor]) -> N
                 lhs = _decode_operand(prog, op.lhs, k, env[op.lhs], env[op.scales[0]])
                 rhs = _decode_operand(prog, op.rhs, k, env[op.rhs], env[op.scales[1]])
             r = torch.einsum(spec, lhs, rhs)
+            for a, b, _ in op.terms:
+                spec = "{},{}->{}".format(*("".join(letters[x] for x in prog.values[v].axes) for v in (a, b, op.out)))
+                r = r + torch.einsum(spec, env[a].float(), env[b].float())
             env[op.out] = r.to(prog.values[op.out].dtype)
         elif isinstance(op, Map):
             args = [bcast(a, out_axes) if isinstance(a, str) else a for a in op.args]
