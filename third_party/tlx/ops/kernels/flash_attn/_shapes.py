@@ -135,6 +135,7 @@ DEFAULT_SUITES = {
     "gfx1250": ("sm90_1", "gfx950_all"),
     "sm90": ("sm90_1", ),
     "sm100": ("sm100_1", ),
+    "sm107": ("sm100_1", ),
     "gfx950": ("gfx950_all", ),
 }
 FOCUS = FocusRegistry("flash_attn", FOCUS_SUITES, DEFAULT_SUITES)

@@ -854,6 +854,19 @@ CATALOG: tuple[OpSpec, ...] = (
     ),
     OpSpec(
         op="flash_attn",
+        arch="sm107",
+        variant="ws_pipelined_persistent",
+        impl="triton.tlx.ops.kernels.flash_attn.sm107:flash_attn",
+        invariant_vocab=_ATTN_DIMS,
+        dtypes=_FP16,
+        accepts=lambda d: d.get("HEAD_DIM") in
+        (64, 128, 256) or (d.get("HEAD_DIM"), d.get("KEY_DIM"), d.get("VALUE_DIM")) == (192, 192, 128),
+        requires=frozenset({"tma", "tmem"}),
+        supports_backward=True,
+        default_space="full",
+    ),
+    OpSpec(
+        op="flash_attn",
         arch="gfx950",
         variant="rotated_cluster_pipeline",
         impl="triton.tlx.ops.kernels.flash_attn.gfx950:flash_attn",
