@@ -66,9 +66,10 @@ Inductor), `emit`, `api`; `configs` (schemas), `default_configs` (built-in knowl
 ## 3. Ownership boundary with Inductor
 
 - TorchTLX Next takes an ATen FX graph (`api.compile_graph(gm, example_inputs, configs=...)`) and returns an
-  `ExecutionPlan`. The intended PT2 integration (**hypothesis**, not implemented) hands it a post-grad
-  subgraph that may span several contractions and lowers the plan as an extern-kernel sequence; Dynamo,
-  AOTAutograd, dynamic shapes, graph-level scheduling and the runtime stay in PT2.
+  `ExecutionPlan`. In PT2 (`passes/next_regions.py`, sm_90, off by default) a post-grad pass matches known
+  multi-contraction subgraphs and lowers each to one extern kernel that runs a plan with a pinned `Strategy`;
+  nothing is searched at compile time. Dynamo, AOTAutograd, dynamic shapes, graph-level scheduling, output
+  allocation (`Program.out_args`, `row_splits`) and the runtime stay in PT2.
 - TorchTLX Next owns: the decomposition of a multi-contraction region (chain modes, partitions, where a
   reduction completes), the composition of warp-specialized kernels, their physical mapping (CTA pairs,
   storage spaces, ring depths), and the joint search over those choices.
