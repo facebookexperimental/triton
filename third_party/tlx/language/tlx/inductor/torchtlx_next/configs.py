@@ -166,6 +166,8 @@ class SchedulingPolicy:
     # Register caps per thread (0: the compiler default).
     maxnreg: tuple[int, ...]
     epilogue_store: tuple[str, ...]
+    # Epilogue warps of a standalone GEMM, most preferred first.
+    epilogue_warps: tuple[int, ...]
     # The scheduling choice split-K variants are derived from: (mainloop, epilogue store, maxnreg, GROUP_M).
     split_k_base: tuple[Mainloop, str, int, int]
     # Programmatic dependent launch: the default, and whether the search times the plan with it flipped.
@@ -185,6 +187,9 @@ class SchedulingPolicy:
         _require(bool(self.mainloops), "SchedulingPolicy.mainloops is empty")
         _require(all(isinstance(r, int) and r >= 0 for r in self.maxnreg), f"maxnreg must be >= 0: {self.maxnreg!r}")
         _require(set(self.epilogue_store) <= set(EPILOGUE_STORES), f"epilogue_store must be in {EPILOGUE_STORES}")
+        _require(
+            bool(self.epilogue_warps) and set(self.epilogue_warps) <= {4, 8},
+            f"epilogue_warps must be a non-empty subset of 4, 8: {self.epilogue_warps!r}")
         _require(
             bool(self.row_realizations) and set(self.row_realizations) <= {"generated", "inductor"},
             f"row_realizations must be a non-empty subset of generated, inductor: {self.row_realizations!r}")
