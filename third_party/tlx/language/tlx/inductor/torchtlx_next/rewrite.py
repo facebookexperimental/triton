@@ -10,10 +10,11 @@ from __future__ import annotations
 import copy
 import dataclasses
 import enum
+from collections.abc import Callable
 
 import torch
 
-from .semantic import Contract, Map, Program, Reduce, Value
+from .semantic import _EVAL_BINARY, _EVAL_UNARY, Contract, Exchange, Map, Program, Reduce, Value
 
 
 class Numerics(enum.Enum):
@@ -46,6 +47,8 @@ class Guarantee(enum.Enum):
     CONTRACT = "contract"
     # A bound that does not depend on the input distribution (e.g. one extra 16-bit rounding per element).
     BOUNDED = "bounded"
+    # Checked on the device for every value its 16-bit input can take.
+    EXHAUSTIVE = "exhaustive"
     # Accepted only because it matched on the sampled inputs; other inputs of the same shape can fail.
     SAMPLED = "sampled"
 
@@ -219,6 +222,121 @@ def approx_transcendentals(prog: Program) -> list[Rewrite]:
             Rewrite("approx_transcendentals", both, Numerics.APPROXIMATE_INTRINSIC,
                     f"{n_both} sigmoid/silu ops on tanh.approx (silu |error| <= |x| * 2^-12)", Guarantee.SAMPLED))
     return found
+
+
+# Ops worth replacing: each expands to tens of instructions on some target.
+_EXPENSIVE = {"erf", "exp", "tanh", "sigmoid", "silu", "div", "rsqrt", "sqrt"}
+
+
+def _chain(prog: Program, v: str) -> tuple[str, list[Map]] | None:
+    """(source, maps) when ``v`` is a function of one 16-bit value alone, element by element."""
+    ops: list[Map] = []
+    leaves: set[str] = set()
+    todo = [v]
+    while todo:
+        x = todo.pop()
+        op = prog.producer(x)
+        if any(o.out == x for o in ops) or x in leaves:
+            continue
+        if x != v and prog.values[x].dtype == torch.bfloat16:
+            leaves.add(x)
+        elif isinstance(op, Map) and op.inputs:
+            ops.append(op)
+            todo += op.inputs
+        else:
+            return None
+    if len(leaves) != 1:
+        return None
+    source = next(iter(leaves))
+    if any(prog.values[o.out].axes != prog.values[source].axes for o in ops):
+        return None
+    order = [op.out for op in prog.ops]
+    return source, sorted(ops, key=lambda o: order.index(o.out))
+
+
+def verified_unary(prog: Program, tables: Callable[[], dict[str, torch.Tensor]]) -> list[Rewrite]:
+    """Chains of maps of one bf16 value -> one cheaper function of the target, proved on all 65536 inputs.
+
+    ``tables`` runs each candidate function on the device over every bf16 value. The chain is recognized by its values,
+    not by its spelling: whatever ops express GELU, its table is GELU's. A candidate replaces it when it gives the same NaN
+    or infinity for the same inputs and, for every finite input, its error is at most one unit in the last place of the exact output or of the input (the change of the
+    function between neighboring inputs), or the fp32 rounding error of the chain as written where that is larger.
+    """
+    new, notes = _clone(prog), []
+    chains = {op.out: _chain(prog, op.out) for op in prog.ops if isinstance(op, Map)}
+    for v, found in chains.items():
+        rounded = prog.values[v].dtype != torch.float32
+        if found is None or not any(op.fn in _EXPENSIVE for op in found[1]) or (rounded and found[1][-1].fn == "cast"):
+            continue
+        # The longest chain only: skip a value that only fp32 ops of the same chain use.
+        users = prog.users(v)
+        if not rounded and v not in prog.outputs and users and all(prog.values[
+                u.out].dtype == torch.float32 and chains.get(u.out) is not None and chains[u.out][0] == found[0]
+                                                                   for u in users):
+            continue
+        name = _match_table(v, *found, tables())
+        if name is not None:
+            if rounded:
+                new.values[f"{v}_fast"] = dataclasses.replace(prog.values[v], name=f"{v}_fast", dtype=torch.float32)
+                _replace_op(
+                    new, v,
+                    [Map(f"{v}_fast", name, (found[0], )),
+                     Map(v, "cast", (f"{v}_fast", ), prog.values[v].dtype)])
+            else:
+                _replace_op(new, v, [Map(v, name, (found[0], ))])
+            notes.append(f"{'+'.join(op.fn for op in found[1] if op.fn != 'cast')} -> {name}")
+    if not notes:
+        return []
+    new.prune()
+    return [
+        Rewrite("verified_unary", new, Numerics.APPROXIMATE_INTRINSIC,
+                f"{'; '.join(notes)}, checked on every bf16 input", Guarantee.EXHAUSTIVE)
+    ]
+
+
+def _match_table(v: str, source: str, ops: list[Map], tables: dict[str, torch.Tensor]) -> str | None:
+    if not tables:
+        return None
+    x = every_bf16(next(iter(tables.values())).device)
+    signs = torch.Generator(x.device).manual_seed(0)
+
+    def run(rounding: float = 0.0) -> torch.Tensor:
+        """The chain in fp64, each op off by a relative ``rounding`` of random sign."""
+        env = {source: x.double()}
+        for op in ops:
+            args = [env[a] if isinstance(a, str) else a for a in op.args]
+            fn = (lambda t: t) if op.fn == "cast" else _EVAL_BINARY.get(op.fn) or _EVAL_UNARY[op.fn]
+            env[op.out] = fn(*args)
+            if rounding and op.fn != "cast":
+                sign = 2 * torch.randint(0, 2, x.shape, generator=signs, device=x.device).double() - 1
+                env[op.out] = env[op.out] * (1 + rounding * sign)
+        return env[v]
+
+    exact = run()
+    noise = torch.stack([(run(2.0**-24) - exact).abs() for _ in range(4)]).amax(0)
+    finite = x.isfinite() & exact.isfinite()
+    order = torch.argsort(x[finite].double())
+    y = exact[finite][order]
+    step = torch.zeros_like(y)
+    slope = (y[1:] - y[:-1]).abs()
+    step[1:] = slope
+    step[:-1] = torch.maximum(step[:-1], slope)
+    ulp = torch.exp2(torch.floor(torch.log2(y.abs().clamp_min(2.0**-126))) - 7)
+    # The target flushes subnormal numbers, also those that are then multiplied by the input.
+    flush = 2.0**-126 * (1 + x[finite][order].double().abs())
+    allowed = torch.maximum(torch.maximum(step, ulp), torch.maximum(noise[finite][order], flush))
+    special = ~finite
+    for name, table in tables.items():
+        got = table.double()[finite][order]
+        same = torch.equal(table.double()[special].nan_to_num(1.5, 2.5, -2.5),
+                           exact[special].nan_to_num(1.5, 2.5, -2.5))
+        if same and bool(((got - y).abs() <= allowed).all()):
+            return name
+    return None
+
+
+def every_bf16(device: torch.device | str) -> torch.Tensor:
+    return torch.arange(1 << 16, dtype=torch.int32, device=device).to(torch.uint16).view(torch.bfloat16)
 
 
 def uncenter_second_moment(prog: Program, require_rounded_source: bool = True) -> list[Rewrite]:
@@ -420,6 +538,123 @@ def explicit_accumulator_cast(prog: Program) -> Program:
         prog.values[acc] = Value(acc, v.axes, torch.float32)
         _replace_op(prog, c.out, [dataclasses.replace(c, out=acc), Map(c.out, "cast", (acc, ), v.dtype)])
     return prog
+
+
+def owner_computes(prog: Program, rank: Callable[[str], int]) -> list[Rewrite]:
+    """``all_reduce`` -> ``reduce_scatter``, the row-local ops after it on this rank's rows only, and an ``all_gather``
+    of the values that are needed in full.
+
+    Every rank computes the same rows from the same sum, so each row needs one owner; a value moves back only where a
+    contraction or an output reads all of it. Exact: an all-reduce is a reduce-scatter followed by an all-gather, and
+    a map or a row reduction of gathered rows is the gather of the maps. Two programs, because gathering is a choice:
+
+    * ``gather late``: each needed value is gathered where it is needed, after as many row-local ops as possible;
+    * ``gather once``: a needed value that follows from another one is recomputed from the gathered one, which moves
+      less data between ranks and computes more.
+    """
+    sums = [e for e in prog.exchanges() if e.kind == "all_reduce"]
+    if not sums:
+        return []
+    found = []
+    for once in (False, True):
+        new = _clone(prog)
+        # value -> its shard; the values that must exist in full; the shard axis of each row axis.
+        shard: dict[str, str] = {}
+        local: dict[str, str] = {}
+        ops: list = []
+        parts, group = sums[0].parts, sums[0].group
+
+        def add(v: str, stem: str) -> str:
+            name = new.fresh(f"{stem}_own")
+            val = new.values[v]
+            new.values[name] = dataclasses.replace(val, name=name, axes=tuple(local.get(a, a) for a in val.axes))
+            return name
+
+        def operand(v: str) -> str | None:
+            """``v`` on this rank's rows, if it can be had without another exchange."""
+            if v in shard:
+                return shard[v]
+            if not any(a in local for a in new.values[v].axes):
+                return v
+            if v not in new.inputs or v in new.views or new.input_layouts[v][0] not in local or \
+                    new.tensor_dims[v] != tuple(range(len(new.values[v].axes))):
+                return None
+            name = add(v, v)
+            rows = new.axes[new.values[name].axes[0]]
+            first = rank(group) * rows
+            new.inputs.append(name)
+            new.views[name], new.row_ranges[name] = v, (first, first + rows)
+            new.input_layouts[name] = new.values[name].axes
+            new.tensor_dims[name] = new.tensor_dims[v]
+            new.input_shapes[name] = (rows, *new.input_shapes[v][1:])
+            shard[v] = name
+            return name
+
+        for op in new.ops:
+            if isinstance(op, Exchange) and op.kind == "all_reduce" and (op.parts, op.group) == (parts, group):
+                m = new.values[op.x].axes[0]
+                # A shard of one row would lose its row axis.
+                if new.axes[m] % parts or new.axes[m] < 2 * parts:
+                    return []
+                if m not in local:
+                    local[m] = new.fresh(f"{m}_own")
+                    new.axes[local[m]] = new.axes[m] // parts
+                shard[op.out] = add(op.out, op.out)
+                ops.append(dataclasses.replace(op, out=shard[op.out], kind="reduce_scatter"))
+                continue
+            if isinstance(op, (Map, Reduce)) and any(
+                    i in shard and i not in new.inputs
+                    for i in op.inputs) and not (isinstance(op, Reduce) and any(a in local for a in op.axes)):
+                have = {i: operand(i) for i in op.inputs}
+                if all(have.values()):
+                    shard[op.out] = add(op.out, op.out)
+                    if isinstance(op, Map):
+                        args = tuple(have[a] if isinstance(a, str) else a for a in op.args)
+                        ops.append(dataclasses.replace(op, out=shard[op.out], args=args))
+                    else:
+                        ops.append(dataclasses.replace(op, out=shard[op.out], x=have[op.x]))
+                    continue
+            ops.append(op)
+        made = {op.out for op in ops}
+        needed = [
+            v for v in shard
+            if v not in new.inputs and v not in made and (v in new.outputs or any(v in op.inputs for op in ops))
+        ]
+        gathered: set[str] = set()
+        for v in needed:
+            again = _recompute(prog, v, gathered | set(prog.inputs)) if once else None
+            back = again if again is not None else [Exchange(v, "all_gather", shard[v], parts, group)]
+            back = [op for op in back if not any(op.out == o.out for o in ops)]
+            gathered.add(v)
+            after = max(i for i, op in enumerate(ops) if op.out == shard[v] or op.out in gathered) + 1
+            ops[after:after] = back
+        new.ops = ops
+        new.prune()
+        used = {a for v in new.values.values() for a in v.axes}
+        new.axes = {a: s for a, s in new.axes.items() if a in used}
+        if once and found and [str(op) for op in new.ops] == [str(op) for op in found[0].program.ops]:
+            break
+        found.append(
+            Rewrite("owner_computes", new, Numerics.EXACT,
+                    f"{len(sums)} all-reduces on their owners' rows, gather {'once' if once else 'late'}"))
+    return found
+
+
+def _recompute(prog: Program, v: str, have: set[str]) -> list | None:
+    """The maps and row reductions that compute ``v`` from values in ``have``, or None. It must start from a computed
+    value: recomputing from the inputs alone would repeat the all-reduce."""
+    need, out = [v], []
+    while need:
+        x = need.pop()
+        op = prog.producer(x)
+        if x in have or any(o.out == x for o in out):
+            continue
+        if not isinstance(op, (Map, Reduce)):
+            return None
+        out.append(op)
+        need += op.inputs
+    order = [op.out for op in prog.ops]
+    return sorted(out, key=lambda op: order.index(op.out))
 
 
 def canonicalize(prog: Program) -> Program:

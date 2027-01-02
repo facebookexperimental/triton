@@ -19864,14 +19864,25 @@ def _launch_register(a, b, bias=None, config=None, out=None):
 
 
 @triton.jit
+def _wait_ready(counter, count):
+    """Spin until ``counter`` (uncached memory) reaches ``count``. Each wave waits on its own. Both only grow and may
+    wrap around, so their difference is compared."""
+    while tl.load(counter, volatile=True) - count < 0:
+        pass
+
+
+@triton.jit
 def matmul_tile(a_ptr, b_ptr, smem_a_top, smem_a_bot, smem_b_left, smem_b_right, a_top_off, a_bot_off, b_left_off,
                 b_right_off, ka, kb, n_steps, stride_ak, stride_bk, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
-                BLOCK_K: tl.constexpr):
+                BLOCK_K: tl.constexpr, ready=0, ready_count=0, remote=False, READY_STEPS: tl.constexpr = 0):
     """Compute one output tile over an even contiguous range of K64 steps.
 
     ``ka`` and ``kb`` are the initial element offsets along K. ``n_steps`` must
     be even and at least two. Both the original data-centric kernel and the new
     Stream-K kernel use this same LDS/MFMA pipeline.
+
+    With ``READY_STEPS`` (even), the rows of A arrive while the kernel runs, ``READY_STEPS`` K steps at a time: a
+    ``remote`` tile loads segment ``s`` once the counter ``ready[s]`` has reached ``ready_count``.
     """
     HALF_M: tl.constexpr = BLOCK_M // 2
     HALF_N: tl.constexpr = BLOCK_N // 2
@@ -19896,6 +19907,10 @@ def matmul_tile(a_ptr, b_ptr, smem_a_top, smem_a_bot, smem_b_left, smem_b_right,
     acc_bl = tl.zeros((HALF_M, HALF_N), dtype=tl.float32)
     acc_tr = tl.zeros((HALF_M, HALF_N), dtype=tl.float32)
     acc_br = tl.zeros((HALF_M, HALF_N), dtype=tl.float32)
+
+    if READY_STEPS > 0:
+        if remote:
+            _wait_ready(ready, ready_count)
 
     # ── Prologue: prefetch K-steps 0,1 into buffers 0,1 (8 commits) ──
     tlx.buffer_load_to_local(smem_b_left[0], b_ptr, b_left_off + kb)
@@ -19930,6 +19945,9 @@ def matmul_tile(a_ptr, b_ptr, smem_a_top, smem_a_bot, smem_b_left, smem_b_right,
         with tlx.warp_pipeline_stage("mfma", priority=0):
             acc_tl = tl.dot(a_top, b_left, acc_tl)
         with tlx.warp_pipeline_stage("mem", priority=1):
+            if READY_STEPS > 0:
+                if remote and (k + 2) % READY_STEPS == 0:
+                    _wait_ready(ready + (k + 2) // READY_STEPS, ready_count)
             a_bot = tlx.local_load(smem_a_bot[0], relaxed=True)
             tlx.buffer_load_to_local(smem_b_left[0], b_ptr, b_left_off + kb)
             tlx.async_load_commit_group()

@@ -11,11 +11,12 @@ from ...hw.resources import BLACKWELL_LIMITS, DeviceLimits
 from .lower import (SCALE_TMEM_COLUMNS, GemmConfig, num_sms, _check_recipe, Launch, Lowered, RowConfig, Strategy,
                     _prefetchable, _tma_storable, deferred, epilogue_riders, lower, nearest_contracts, region,
                     region_sinks)
+from . import gfx950
 from .configs import Configs, CostModel, Mainloop, Residency
 from .default_configs import DEFAULT
 from .registers import GROUP_ROWS, _tile_inputs, _tile_value, members, on_registers, operand_map, operand_sum, oriented, plain_product, role_regs
 from .rewrite import (Guarantee, Numerics, approx_transcendentals, commute_row_scale, rematerialize, sum_contractions,
-                      uncenter_second_moment)
+                      uncenter_second_moment, verified_unary)
 from .semantic import Contract, Map, Program, Reduce
 from .tiling import ChainMode, axis_roles, chain_edges
 
@@ -533,6 +534,8 @@ class Unit:
 def mode_assignments(prog: Program) -> list[dict[tuple[str, str], ChainMode]]:
     """Every legal mode per chain edge; a contraction streams into at most one consumer."""
     edges = [e for e in chain_edges(prog) if not e.reductions]
+    if gfx950.is_target():
+        return [{(e.producer, e.consumer): ChainMode.MATERIALIZE for e in edges}]
     out = []
     for modes in itertools.product([ChainMode.MATERIALIZE, ChainMode.STREAM, ChainMode.SLAB], repeat=len(edges)):
         mode_map = {(e.producer, e.consumer): m for e, m in zip(edges, modes)}
@@ -616,21 +619,29 @@ def units(prog: Program, mode_map: dict[tuple[str, str], ChainMode], limits: Dev
             rows = _deferred_clk(prog, contracts[n], cm)
             rn = axis_roles(prog, contracts[n])
             partial = 2 * prog.axes[rn.m] * prog.axes[rn.n] * 4 / cm.hbm_bytes_per_s * cm.clock_hz
+            if gfx950.is_target():
+                out.append(Unit((n, ), [Option({n: cfg}) for cfg in gfx950.ranked_configs(prog, contracts[n])]))
+                continue
             opts = sorted(
                 _single_configs(prog, contracts[n], limits, configs),
                 key=lambda cfg: _with_rows(_single_estimate(prog, contracts[n], cfg, cm), cfg, rows, partial, cm))
             out.append(Unit((n, ), [Option({n: cfg}) for cfg in opts]))
-    for n in contracts:
+    for n in ["", *contracts] if gfx950.is_target() else contracts:
         rows = [] if any(n in pq for pq in streamed) else _row_configs(prog, n, configs)
         if rows:
-            out.append(Unit((f"rows after {n}", ), [Option({}, rows={n: cfg}) for cfg in rows]))
+            out.append(Unit((f"rows after {n or 'inputs'}", ), [Option({}, rows={n: cfg}) for cfg in rows]))
     return out
 
 
 def _row_configs(prog: Program, c: str, configs: Configs = DEFAULT) -> list[RowConfig]:
-    """Row kernel options for the ops deferred after ``c``, the default first; empty when there are none."""
+    """Row kernel options for the ops deferred after ``c`` (``""``: those of inputs alone), the default first; empty when
+    there are none."""
     tp, st, sp = configs.tiling, configs.storage, configs.scheduling
-    late = deferred(prog, c)
+    if c:
+        late = deferred(prog, c)
+    else:
+        near = nearest_contracts(prog)
+        late = {op.out for op in prog.ops if not isinstance(op, Contract) and not near[op.out]}
     axes = {r.axes for r in prog.ops if isinstance(r, Reduce) and r.out in late}
     if len(axes) != 1 or len(next(iter(axes))) != 1:
         return []
@@ -877,6 +888,7 @@ def variants(prog: Program, allow_sampled: bool = False,
     if unknown:
         raise ValueError(f"configs {configs.name!r}: no rewrite implements {unknown}")
     found = [rw for r in configs.rewrites if r.enabled for rw in _REWRITES[r.id](prog)]
+    found += verified_unary(prog, gfx950.unary_tables)
     for rw in found:
         if rw.guarantee is Guarantee.SAMPLED and not allow_sampled:
             continue
