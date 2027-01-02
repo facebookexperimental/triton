@@ -8,7 +8,8 @@ own roles where they fit. This document states what the code does and what was m
 
 Contents: 1 motivation; 2 architecture; 3 boundary with Inductor; 4 reuse matrix; 5 computation view; 6
 HW-first decomposition, composition and mapping; 7 tlx.ops component contracts; 8 Core and Configs; 9
-walkthroughs; 10 partitions; 11 Configs-only experiments; 12 evidence; 13 limitations.
+walkthroughs; 10 partitions; 11 Configs-only experiments; 12 evidence; 13 limitations; 14
+sm_90.
 
 ## 1. Motivation and the three pillars
 
@@ -723,3 +724,44 @@ Hypotheses:
   across the pair's A halves every step, plus a pair transform role.
 - Removing the references after one review cycle would leave the core at its current size and remove
   `reference.py` (section 12, code size).
+
+## 14. Hopper (sm_90): register accumulators
+
+`wgmma` accumulates in the warps' registers, so no other role can read the accumulator. The MMA role and its
+epilogue are one task. The accumulator is `Space.REG`: it is a buffer of the plan, not a channel. The semantic
+program, rewrites, regions, partitions, rings, the tile emitter and the search are the ones sm_100 uses;
+`registers.py` lowers them.
+
+| Mechanism | How | Effect |
+| --- | --- | --- |
+| 64-row wgmma roles | m pieces that share one ring slot (`Channel.pieces`) | one B tile per 128 rows |
+| Several stored outputs | the epilogue stores every sink, by TMA ring or by pointer | no re-read of the product |
+| Prefetched inputs | a TMA role streams the epilogue's [m, n] inputs | residuals and saved activations |
+| `map_a` | the MMA role maps one or two HBM values to A's tile in SMEM before the wgmma | no kernel, write or re-read for a derived operand |
+| `operand_sum` | a split-K role sums the A tile it multiplies | weight and bias gradients from one read |
+| Contraction groups | tiles of siblings interleave | the shared operand comes from HBM once |
+| `Contract.terms` | several products add into one accumulator | sums of gradients without an [m, n] round trip |
+| Row epilogue + column sums | row reductions in the tile, column sums per program, one combine | normalization in one pass |
+| `programs_per_sm` | small tiles, several CTAs per SM | more epilogue warps for costly maps |
+| Mainloops | tlx.ops' `_run_producer`/`_consume_tile` for one plain product, else the composed loop | equal times |
+
+Two rewrites serve it. `sum_contractions` merges the products of a sum; it moves a rounding point, so it is
+`BOUNDED`. `rematerialize` recomputes an [m, n] value from HBM inputs and row vectors; it is exact.
+
+Register budget: `ptxas` checks a wgmma against the launch's average register count, not the task's own
+(error C7602). `role_regs` applies that rule, so 256 columns on two wgmma roles leave no room for a prefetch
+role, and two programs per SM cannot use 256 columns.
+
+Rejected by name: STREAM and SLAB (they compose TMEM accumulators), CTA pairs, more than one producer, batched
+and scaled contractions, tiles other than 64 or 128 rows, n that is not a multiple of BLOCK_N, operand sums
+without split K, column sums of a group or of a tile narrower than the row, a sum of products that is split,
+grouped or mapped, and a tile over its register share. Ragged m and k are supported.
+
+Not implemented: programs that keep a whole weight in SMEM. A kernel that fuses several projections needs all
+of their weights resident; two 256x256 or one 256x512 bf16 weight already exceed 227 KB.
+
+Measured on one H100 against stock Inductor (**verified**; paired medians, eager oracle, bf16, about 2e5 rows,
+D = 256): two-layer GELU MLP with residual 1.52-1.53x, its backward 1.40x, three input gradients plus
+LayerNorm backward plus three weight gradients 1.77-1.82x, one weight and bias gradient 1.56-1.87x, LayerNorm
+plus three projections 1.24-1.28x, SwiGLU MLP 1.40x. The kernels are bound by HBM, so the gain is the number of
+[m, n] passes a plan removes; costly maps (erf, exp) bind next, on the 4 or 8 warps that also issue the MMAs.
