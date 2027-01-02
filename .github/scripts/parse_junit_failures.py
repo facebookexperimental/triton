@@ -23,6 +23,7 @@ of objects), defaulting to ``[]`` when there are no failures. Each object has:
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -89,8 +90,19 @@ def collect_failures(paths):
             if not failure_nodes:
                 continue
             rid = raw_id(tc.get("classname", ""), tc.get("name", ""))
-            msg = (failure_nodes[0].get("message") or "").strip()
-            failures.append((rid, msg))
+            node = failure_nodes[0]
+            msg = (node.get("message") or "").strip()
+            norm = normalize(rid)
+            if node.tag == "error" and msg == "collection failure" and not tc.get("classname"):
+                # Pytest puts the common exception in the traceback, not the message attribute.
+                causes = re.findall(r"^E[ \t]+([\w.]+): (.+)$", node.text or "", re.M)
+                norm = "pytest-collection:unknown"
+                if causes:
+                    kind, detail = causes[-1]
+                    msg = f"{kind}: {detail}"
+                    digest = hashlib.sha256(msg.encode()).hexdigest()[:12]
+                    norm = f"pytest-collection:{kind}-{digest}"
+            failures.append((norm, rid, msg))
     return failures, missing_paths
 
 
@@ -98,8 +110,7 @@ def build_items(failures, workflow, job):
     """Group raw failures by normalized identity into reporter-ready items."""
     grouped = {}
     order = []
-    for rid, msg in failures:
-        norm = normalize(rid)
+    for norm, rid, msg in failures:
         if norm not in grouped:
             grouped[norm] = {"raw": [], "summary": ""}
             order.append(norm)

@@ -42,14 +42,22 @@ def decide(api, repo, title, labels, run_id):
     return "skip" if newer else "file"
 
 
-def recovered(body, proof):
+def recovered(body, proof, failing_ids=()):
     if not proof["complete"]:
         return False
     raw = re.search(r"^### Raw failing test IDs\n```\n(.*?)\n```", body or "", re.M | re.S)
     ids = set(raw[1].splitlines()) if raw else set()
+    norm = re.search(r"^\| Normalized failing identity \| `([^`]+)` \|", body or "", re.M)
+    legacy = norm and ids == {norm[1]} and "\n### Summary\n```\ncollection failure\n```" in body
+    if legacy or (norm and norm[1].startswith("pytest-collection:")):
+        # The failed IDs are modules, but a passing pytest ID is module[.Class]::test.
+        classes = {rid.partition("::")[0] for rid in proof["passed"] if "::" in rid}
+        return bool(ids) and ids.isdisjoint(failing_ids) and all(
+            module and "::" not in module and any(c == module or c.startswith(module + ".")
+                                                  for c in classes)
+            for module in ids)
     if ids and ids <= set(proof["passed"]):
         return True
-    norm = re.search(r"^\| Normalized failing identity \| `([^`]+)` \|", body or "", re.M)
     return bool(norm and norm[1] in proof["resolved"])
 
 
@@ -65,6 +73,7 @@ def reconcile(api, repo, prefix, labels, failures_json, run_url, run_id, recover
         print("Fallback failure present (no per-test signal); closing nothing.")
         return []
     still_failing = {f["issue_title"] for f in failures}
+    failing_ids = {rid for f in failures for rid in f.get("raw_failure_ids", "").splitlines()}
     closed = []
     for issue in api("GET", f"repos/{repo}/issues?state=open&labels={quote(','.join(labels))}&per_page=100",
                      paginate=True):
@@ -72,12 +81,12 @@ def reconcile(api, repo, prefix, labels, failures_json, run_url, run_id, recover
             continue
         if any(l["name"] == FLAKY for l in issue["labels"]):
             continue
-        if run_id_of(issue["body"]) > run_id or not recovered(issue["body"], proof):
+        if run_id_of(issue["body"]) > run_id or not recovered(issue["body"], proof, failing_ids):
             continue
         api(
             "POST", f"repos/{repo}/issues/{issue['number']}/comments", {
                 "body":
-                f"Auto-closing after the previously failing tests passed in {run_url}. "
+                f"Auto-closing after {run_url} verified recovery. "
                 "A new failure after this recovery will get a new issue."
             })
         api("PATCH", f"repos/{repo}/issues/{issue['number']}",
