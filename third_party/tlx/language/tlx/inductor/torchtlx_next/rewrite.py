@@ -305,7 +305,8 @@ def sum_contractions(prog: Program) -> list[Rewrite]:
         for op in reversed(new.ops):
             chain, cur = [], op
             # Walk an fp32 add chain from its last add down.
-            while isinstance(cur, Map) and cur.fn == "add" and new.values[cur.out].dtype == torch.float32:
+            while isinstance(cur, Map) and cur.fn == "add" and new.values[
+                    cur.out].dtype == torch.float32 and cur.args[0] != cur.args[1]:
                 pick = next(((i, c) for i in (1, 0) for c in [_rounded_contraction(new, cur.args[i])] if c), None)
                 if pick is None or (chain and new.values[pick[1].out].axes != new.values[chain[0][1].out].axes):
                     break
