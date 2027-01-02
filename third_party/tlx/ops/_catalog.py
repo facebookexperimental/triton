@@ -525,6 +525,29 @@ CATALOG: tuple[OpSpec, ...] = (
         impl="triton.tlx.ops.kernels.collectives.all_reduce.gfx950:Workspace",
     ),
     OpSpec(
+        op="all_gather",
+        arch="gfx950",
+        variant="pull",
+        impl="triton.tlx.ops.kernels.collectives.all_gather.gfx950:all_gather",
+        # Bytes are copied, so any dtype. tl.arange over the ranks needs a power of two; one node has at most 8 GPUs.
+        accepts=lambda d: d["world"] in (2, 4, 8),
+    ),
+    OpSpec(
+        op="all_to_all",
+        arch="gfx950",
+        variant="pull",
+        impl="triton.tlx.ops.kernels.collectives.all_to_all.gfx950:all_to_all",
+        accepts=lambda d: d["world"] in (2, 4, 8),
+    ),
+    OpSpec(
+        op="reduce_scatter",
+        arch="gfx950",
+        variant="two_shot_first_half",
+        impl="triton.tlx.ops.kernels.collectives.reduce_scatter.gfx950:reduce_scatter",
+        dtypes=_BF16,
+        accepts=lambda d: d["world"] in (2, 4, 8),
+    ),
+    OpSpec(
         op="all_reduce_norm_residual_norm",
         arch="gfx950",
         variant="fused_one_shot",
@@ -993,6 +1016,16 @@ CATALOG: tuple[OpSpec, ...] = (
         dtypes=_FP16,
         accepts=lambda d: d.get("HEAD_DIM") in (64, 128),
         requires=frozenset({"tma"}),
+        supports_backward=False,
+    ),
+    OpSpec(
+        op="flash_attn_window",
+        arch="gfx950",
+        variant="split_k_cluster_pipeline",
+        impl="triton.tlx.ops.kernels.flash_attn_window.gfx950:flash_attn_window",
+        invariant_vocab=_ATTN_DIMS,
+        dtypes=_BF16,
+        accepts=lambda d: d["HEAD_DIM"] == 128 and d["GROUP"] <= 128,
         supports_backward=False,
     ),
     OpSpec(
