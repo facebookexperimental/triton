@@ -569,6 +569,11 @@ def reg_gemm(prog: Program, group: list[Contract], cfg: GemmConfig, stored: list
                 ctx = TileContext(prog, mbs[0].roles, w, env, set())
                 ctx.emit(list(amap.ops))
                 tile = ctx.env[lhs]
+                if steps * splits * bk > k:
+                    # A map can turn TMA's zero padding into NaN or infinity, even before the dot.
+                    at = f"({k_at} + tl.arange(0, BK) < {k})" + ("[:, None]" if a.trans else "[None, :]")
+                    w(f"a_valid = tl.where({at}, {tile}, tl.full((), 0, {tile}.dtype))")
+                    tile = "a_valid"
                 src = src if in_place else f"a_mapped[(kt % 2) * {groups} + cid]"
                 w(f"tlx.local_store({src}, {tile})")
                 w('tlx.fence("async_shared")')
