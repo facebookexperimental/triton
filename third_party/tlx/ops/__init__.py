@@ -131,12 +131,13 @@ __all__ = [
     "mm", "mm_bias_grad", "mm_fp32", "int4_embedding", "mm_fp8", "mm_mxfp", "mm_mxfp_configs", "mm_mxfp_launch",
     "mm_mxfp6", "grouped_gemm", "grouped_gemm_mxfp8", "grouped_mm", "grouped_mm_swiglu", "moe", "moe_routing",
     "moe_finalize", "moe_router_topk_align", "moe_mxfp4_sort_quant", "norm_residual_norm", "all_reduce",
-    "all_reduce_workspace", "all_reduce_norm_residual_norm", "moe_finalize_sharded", "moe_mxfp4_mids_all_gather",
-    "tpmoe_mxfp4", "tpmoe_mxfp4_workspace", "tpmoe_mxfp4_prepare_weights", "rmsnorm_gate", "router_gemm",
-    "qk_norm_rope_kv_cache", "addmm", "addmm_mul_add", "addmm_mul_add_launch", "flash_attn", "flash_attn_mxfp8",
-    "flash_attn_varlen", "flash_attn_varlen_mxfp8", "linear_rowscale", "linear_rowscale_launch", "window_attn_varlen",
-    "rmsnorm_cat", "swiglu_ffn", "mla_window_attn", "hstu_attn_dev", "hstu_cross_attn", "kimi_delta_attention",
-    "kda_paged_prefill", "kda_recurrent_decode", "prepare_flash_attn_varlen_backward", "flash_attn_varlen_backward",
+    "all_reduce_workspace", "all_reduce_norm_residual_norm", "all_gather", "all_to_all", "reduce_scatter",
+    "moe_finalize_sharded", "moe_mxfp4_mids_all_gather", "tpmoe_mxfp4", "tpmoe_mxfp4_workspace",
+    "tpmoe_mxfp4_prepare_weights", "rmsnorm_gate", "router_gemm", "qk_norm_rope_kv_cache", "addmm", "addmm_mul_add",
+    "addmm_mul_add_launch", "flash_attn", "flash_attn_mxfp8", "flash_attn_varlen", "flash_attn_varlen_mxfp8",
+    "linear_rowscale", "linear_rowscale_launch", "window_attn_varlen", "flash_attn_window", "rmsnorm_cat", "swiglu_ffn",
+    "mla_window_attn", "hstu_attn_dev", "hstu_cross_attn", "kimi_delta_attention", "kda_paged_prefill",
+    "kda_recurrent_decode", "prepare_flash_attn_varlen_backward", "flash_attn_varlen_backward",
     "paged_attention_decode", "paged_attention_prefill", "paged_attention_decode_workspace",
     "allocate_paged_kv_cache_5d", "reshape_and_cache_5d", "UnsupportedOp", "UnsupportedBackward", "InvalidInput",
     "BitwiseInvarianceSpec", "Space", "paged_prefill", "moe_nvfp4", "mm_all_reduce_norm_residual_norm",
@@ -1624,11 +1625,14 @@ def norm_residual_norm(stream, branch, *, post_weight=None, post_norm_input_scal
 
 def all_reduce_workspace(max_numel, *, group=None, gather_bytes=0):
     """Peer-mapped buffers for the collectives of ``tlx.ops`` (``all_reduce``, ``all_reduce_norm_residual_norm``,
-    ``moe_finalize_sharded``, ``moe_mxfp4_mids_all_gather``) on the current device.
+    ``all_gather``, ``all_to_all``, ``reduce_scatter``, ``moe_finalize_sharded``, ``moe_mxfp4_mids_all_gather``) on
+    the current device.
 
     Collective over ``group`` (default: the world group of an initialized ``torch.distributed`` with one GPU per
     rank on one node). ``workspace.input(*shape)`` returns a view of the symmetric BF16 input buffer, which holds
-    ``max_numel`` elements; write the local partial into it and pass that view to the op. Calls on one workspace
+    ``max_numel`` elements; write the local partial into it and pass that view to the op. ``all_gather`` and
+    ``all_to_all`` move bytes and take any dtype: ``workspace.input(*shape, dtype=...)`` views the same
+    ``2 * max_numel`` bytes. Calls on one workspace
     must not overlap: issue them from one stream or order the streams, and give each concurrent stream its own
     workspace. A failure during setup raises on every rank.
     ``gather_bytes`` bounds the bytes one rank contributes to a ``moe_mxfp4_mids_all_gather`` call (the default 0
@@ -1678,6 +1682,136 @@ def all_reduce(x, workspace, *, out=None, space=None):
     check_inputs(spec, dtype=x.dtype, world=workspace.world)
     check_backward(spec, x, out)
     _check_enforced("all_reduce", spec, invariance)
+    with torch.cuda.device(x.device):
+        return fn(x, workspace, out)
+
+
+def _check_symmetric_input(op, x, workspace, strided_blocks=False):
+    """``x`` lies in ``workspace``'s symmetric input at a 16-byte aligned offset; contiguous, or with
+    ``strided_blocks`` contiguous dim-0 blocks any 16-byte multiple apart."""
+    import torch
+
+    if not isinstance(x, torch.Tensor) or x.dim() < 1 or x.numel() == 0:
+        raise InvalidInput(f"tlx.ops.{op} expects a non-empty tensor of at least one dimension")
+    if getattr(workspace, "closed", False):
+        raise InvalidInput(f"tlx.ops.{op} got a closed workspace")
+    offset = workspace.offset(x) if hasattr(workspace, "offset") else None
+    if offset is None or offset % 16:
+        raise InvalidInput(f"tlx.ops.{op} expects the input in its workspace's symmetric input (workspace.input(...) "
+                           f"or a view of it) at a 16-byte aligned offset")
+    if strided_blocks:
+        stride_bytes = x.stride(0) * x.element_size()
+        ok = x[0].is_contiguous() and stride_bytes % 16 == 0 and stride_bytes >= x[0].numel() * x.element_size()
+    else:
+        ok = x.is_contiguous()
+    if not ok:
+        layout = "contiguous dim-0 blocks that are 16-byte multiples apart" if strided_blocks else "a contiguous input"
+        raise InvalidInput(f"tlx.ops.{op} expects {layout}")
+
+
+def _check_collective_out(op, out, shape, x, block_bytes, strided_blocks=False):
+    """``out`` of ``shape`` and ``x``'s dtype and device, 16-byte aligned, not aliasing ``x``. With ``strided_blocks``
+    each dim-0 block must be contiguous and the blocks may sit at any 16-byte multiple apart without overlapping."""
+    import torch
+
+    if out is None:
+        return
+    ok = (isinstance(out, torch.Tensor) and tuple(out.shape) == tuple(shape) and out.dtype == x.dtype
+          and out.device == x.device and out.data_ptr() % 16 == 0 and not torch._C._overlaps(out, x))
+    if ok and strided_blocks:
+        ok = (out[0].is_contiguous() and out.stride(0) * out.element_size() % 16 == 0
+              and out.stride(0) * out.element_size() >= block_bytes)
+    elif ok:
+        ok = out.is_contiguous()
+    if not ok:
+        layout = "dim-0 blocks that are contiguous and 16-byte multiples apart" if strided_blocks else "contiguous"
+        raise InvalidInput(f"tlx.ops.{op} expects a 16-byte aligned out of shape {tuple(shape)} and dtype {x.dtype}, "
+                           f"{layout}, that does not alias the input")
+
+
+def all_gather(x, workspace, *, out=None, space=None):
+    """Concatenation along dim 0 of every rank's ``x``, in rank order, returned on every rank. Forward only.
+
+    ``x`` is contiguous and lies in ``workspace``'s symmetric input (``workspace.input(*shape, dtype=...)`` or a view of
+    it) at a 16-byte aligned offset, the same view on every rank; any dtype, as long as ``x`` is a whole number of
+    16-byte slices. The data is copied bit for bit, so the result is deterministic and the same on every rank.
+    Pulled reads are link-bound from about 8 MB per rank.
+    Returns ``out`` (shape ``(world * x.shape[0], *x.shape[1:])``, contiguous, 16-byte aligned), filling it when
+    passed. Only ``space="heuristic"`` is provided.
+    """
+    import torch
+
+    _check_symmetric_input("all_gather", x, workspace)
+    if x.numel() * x.element_size() % 16:
+        raise InvalidInput("tlx.ops.all_gather expects a whole number of 16-byte slices per rank")
+    _check_collective_out("all_gather", out, (workspace.world * x.shape[0], *x.shape[1:]), x, 0)
+    space_name, invariance = _normalize_space_arg("all_gather", space)
+    _check_single_config_space("all_gather", space_name)
+    fn, spec = impl_for("all_gather", device=x.device)
+    check_inputs(spec, dtype=x.dtype, world=workspace.world)
+    check_backward(spec, x, out)
+    _check_enforced("all_gather", spec, invariance)
+    with torch.cuda.device(x.device):
+        return fn(x, workspace, out)
+
+
+def all_to_all(x, workspace, *, out=None, space=None):
+    """Equal-split all-to-all: ``out[p]`` on rank ``r`` is ``x[r]`` of rank ``p``. Forward only.
+
+    ``x`` has ``world`` blocks along dim 0 and lies in ``workspace``'s symmetric input (``workspace.input(...)`` or a
+    view of it) at a 16-byte aligned offset, the same view on every rank; any dtype, as long as a block is a whole
+    number of 16-byte slices. ``out`` has ``x``'s shape. Each block of ``x`` and of ``out`` must be contiguous, but the
+    blocks may be any 16-byte multiple apart, so a caller can send a row range of a larger symmetric tensor and
+    receive into a row range of another (``recv[:, lo:hi]``). The data is copied bit for bit, so the result is
+    deterministic. Returns ``out``, filling it when passed. Only ``space="heuristic"`` is provided.
+    """
+    import torch
+
+    _check_symmetric_input("all_to_all", x, workspace, strided_blocks=True)
+    if x.shape[0] != workspace.world:
+        raise InvalidInput(f"tlx.ops.all_to_all expects {workspace.world} blocks along dim 0, got {x.shape[0]}")
+    block_bytes = x[0].numel() * x.element_size()
+    if block_bytes % 16:
+        raise InvalidInput("tlx.ops.all_to_all expects blocks of a whole number of 16-byte slices")
+    _check_collective_out("all_to_all", out, x.shape, x, block_bytes, strided_blocks=True)
+    space_name, invariance = _normalize_space_arg("all_to_all", space)
+    _check_single_config_space("all_to_all", space_name)
+    fn, spec = impl_for("all_to_all", device=x.device)
+    check_inputs(spec, dtype=x.dtype, world=workspace.world)
+    check_backward(spec, x, out)
+    _check_enforced("all_to_all", spec, invariance)
+    with torch.cuda.device(x.device):
+        return fn(x, workspace, out)
+
+
+def reduce_scatter(x, workspace, *, out=None, space=None):
+    """Sum of ``x`` over the ranks, scattered along dim 0: rank ``r`` gets rows ``[r * m, (r + 1) * m)`` of the sum,
+    ``m = x.shape[0] // world``. Forward only.
+
+    ``x`` is contiguous BF16 and lies in ``workspace``'s symmetric input (``workspace.input(*shape)`` or a view of it)
+    at a 16-byte aligned offset, the same view on every rank; dim 0 is a multiple of ``world`` and a partition is a
+    whole number of 16-byte slices. Each element is ``all_reduce``'s FP32 sum of the ranks' values, rounded to BF16:
+    bitwise equal to the matching rows of ``all_reduce`` of the same inputs and the same on every rank, for every
+    token count. Returns ``out``
+    (BF16, shape ``(m, *x.shape[1:])``, contiguous, 16-byte aligned), filling it when passed. Only
+    ``space="heuristic"`` is provided.
+    """
+    import torch
+
+    if not isinstance(x, torch.Tensor) or x.dtype != torch.bfloat16:
+        raise InvalidInput("tlx.ops.reduce_scatter expects a contiguous BF16 tensor")
+    _check_symmetric_input("reduce_scatter", x, workspace)
+    W = workspace.world
+    if x.dim() < 1 or x.shape[0] % W or (x.numel() // W) % 8:
+        raise InvalidInput(f"tlx.ops.reduce_scatter expects dim 0 a multiple of {W} and partitions of a whole number "
+                           f"of 16-byte slices")
+    _check_collective_out("reduce_scatter", out, (x.shape[0] // W, *x.shape[1:]), x, 0)
+    space_name, invariance = _normalize_space_arg("reduce_scatter", space)
+    _check_single_config_space("reduce_scatter", space_name)
+    fn, spec = impl_for("reduce_scatter", device=x.device)
+    check_inputs(spec, dtype=x.dtype, world=W)
+    check_backward(spec, x, out)
+    _check_enforced("reduce_scatter", spec, invariance)
     with torch.cuda.device(x.device):
         return fn(x, workspace, out)
 
@@ -3059,6 +3193,51 @@ def window_attn_varlen(q, k, v, cu_seqlens, window_size, sm_scale=None, *, space
     _check_enforced("window_attn_varlen", spec, invariance)
     with torch.cuda.device(q.device):
         return fn(q, k, v, cu_seqlens, tuple(window_size), sm_scale)
+
+
+def flash_attn_window(q, k, v, window=0, sm_scale=None, *, out=None, space=None):
+    """Causal self-attention with an optional sliding window and native GQA, forward only.
+
+    Q is ``(B, HQ, T, HEAD_DIM)`` and K/V are ``(B, HK, T, HEAD_DIM)``, or all three without the batch dim. ``HK``
+    divides ``HQ``; query head ``h`` uses KV head ``h // (HQ // HK)``, so callers never expand K/V. Query ``i`` sees
+    keys ``max(0, i - window + 1) .. i``; ``window=0`` is global. ``sm_scale`` defaults to ``HEAD_DIM ** -0.5``.
+
+    The head dim must have unit stride; every other stride is free, so Q, K, V and ``out`` may be views of larger
+    buffers. ``out`` has Q's shape and must not overlap an input or itself. Supported on gfx950: BF16, ``HEAD_DIM``
+    128, ``HQ // HK <= 128``.
+    """
+    import torch
+
+    op = "tlx.ops.flash_attn_window"
+    if q.ndim not in (3, 4) or k.ndim != q.ndim or v.ndim != q.ndim:
+        raise InvalidInput(f"{op} expects Q/K/V of rank 3 (heads, tokens, head_dim) or 4 (batch first)")
+    if (k.shape != v.shape or q.shape[:-3] != k.shape[:-3] or q.shape[-2:] != k.shape[-2:] or k.shape[-3] < 1
+            or q.shape[-3] % k.shape[-3] != 0):
+        raise InvalidInput(f"{op} expects K/V of one shape with Q's batch, tokens and head dim, and a head count that "
+                           f"divides Q's; got q={tuple(q.shape)}, k={tuple(k.shape)}, v={tuple(v.shape)}")
+    if q.dtype != k.dtype or q.dtype != v.dtype:
+        raise InvalidInput(f"{op} expects Q/K/V to have the same dtype")
+    if k.device != q.device or v.device != q.device:
+        raise InvalidInput(f"{op} expects Q/K/V on one device")
+    if type(window) is not int or window < 0:
+        raise InvalidInput(f"{op} expects a non-negative int window; got {window!r}")
+    if sm_scale is not None and not 0 < sm_scale < math.inf:
+        raise InvalidInput(f"{op} expects a positive finite sm_scale; got {sm_scale!r}")
+    if out is not None:
+        if out.shape != q.shape or out.dtype != q.dtype or out.device != q.device:
+            raise InvalidInput(f"{op} expects out with Q's shape, dtype and device")
+        if torch._debug_has_internal_overlap(out) == 1 or any(torch._C._overlaps(out, t) for t in (q, k, v)):
+            raise InvalidInput(f"{op} expects an out that overlaps neither an input nor itself")
+    if any(t.stride(-1) != 1 for t in (q, k, v) + (() if out is None else (out, ))):
+        raise InvalidInput(f"{op} expects unit-stride head dims")
+    space_name, invariance = _normalize_space_arg("flash_attn_window", space)
+    _check_single_config_space("flash_attn_window", space_name)
+    fn, spec = impl_for("flash_attn_window", device=q.device)
+    check_inputs(spec, dtype=q.dtype, HEAD_DIM=q.shape[-1], GROUP=q.shape[-3] // k.shape[-3])
+    check_backward(spec, q, k, v, *(() if out is None else (out, )))
+    _check_enforced("flash_attn_window", spec, invariance)
+    with torch.cuda.device(q.device):
+        return fn(q, k, v, window, sm_scale, out)
 
 
 def _check_lora(name, proj, d_model, out_features):
