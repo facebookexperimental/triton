@@ -263,6 +263,8 @@ class PlainKernel:
     tasks: list = dataclasses.field(default_factory=list)
     channels: list = dataclasses.field(default_factory=list)
     buffers: list = dataclasses.field(default_factory=list)
+    # Extra Triton launch options (keyword -> value), e.g. an AMD kernel's MFMA shape.
+    options: dict[str, object] = dataclasses.field(default_factory=dict)
 
     def usage(self) -> Usage:
         return Usage(0, 0)
@@ -297,6 +299,8 @@ class ExternalKernel:
     # What a dump records about the unit (``inductor.unit_text``).
     describe: object = None
     realizer: str = "inductor"
+    # ``fn`` takes ``out_buf``: a buffer for its one output.
+    takes_out: bool = False
     constexprs: dict = dataclasses.field(default_factory=lambda: {"ROWS": 1, "EXTERNAL": 1})
     params: list = dataclasses.field(default_factory=list)
     num_warps: int = 0

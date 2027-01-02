@@ -165,7 +165,21 @@ SM90 = dataclasses.replace(
     recipes=(),
 )
 
+# gfx950: one 8-wave program fills a compute unit and holds 8192 fp32 values several times over in registers. Its GEMM
+# space is ``gfx950.ranked_configs``.
+GFX950 = dataclasses.replace(
+    DEFAULT,
+    name="gfx950",
+    # AMD has no approximate tanh instruction.
+    rewrites=tuple(r for r in DEFAULT.rewrites if r.id != "approx_transcendentals"),
+    scheduling=dataclasses.replace(DEFAULT.scheduling, row_warps_resident=(8, 4)),
+    storage=dataclasses.replace(DEFAULT.storage, row_resident_max_cols=8192),
+    row_defaults=dataclasses.replace(DEFAULT.row_defaults, resident_max_cols=8192, max_warps=8),
+)
+
 
 def default_configs() -> Configs:
     """The built-in Configs of the visible target; ``DEFAULT`` (sm_100) without one."""
-    return SM90 if current_target().is_hopper else DEFAULT
+    from .gfx950 import is_target
+
+    return GFX950 if is_target() else SM90 if current_target().is_hopper else DEFAULT
