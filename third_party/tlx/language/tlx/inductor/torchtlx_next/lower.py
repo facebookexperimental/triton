@@ -468,6 +468,8 @@ class TileContext:
     def store(self, name: str) -> None:
         axes = self.prog.values[name].axes
         ptr = f"{name}_out_ptr + {self._index(axes, f'{name}_out_s')}"
+        if name in self.prog.row_splits:
+            ptr += f" + (rows // {self.prog.row_splits[name]}).to(tl.int64)[:, None] * {name}_out_gap"
         if len(axes) == 1:
             # Tile values are 2-D: a row vector is [BM, 1], a column vector [1, BN].
             ptr = f"({ptr})" + ("[:, None]" if axes[0] == self.roles.m else "[None, :]")
@@ -483,6 +485,9 @@ def _ptr_params(prog: Program, names: list[str], suffix: str = "") -> tuple[list
         for i, d in enumerate(dims):
             params.append(f"{n}{suffix}_s{i}")
             args.append(f"{n}.stride({d})")
+        if suffix and n in prog.row_splits:
+            params.append(f"{n}{suffix}_gap")
+            args.append(f"{n}_gap")
     return params, args
 
 

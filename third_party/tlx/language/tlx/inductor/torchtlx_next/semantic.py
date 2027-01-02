@@ -108,6 +108,11 @@ class Program:
     tensor_dims: dict[str, tuple[int, ...]] = dataclasses.field(default_factory=dict)
     # ATen shape of each output tensor, size-1 dims included.
     output_shapes: dict[str, tuple[int, ...]] = dataclasses.field(default_factory=dict)
+    # Outputs the caller allocates: trailing ``run`` arguments, in this order.
+    out_args: tuple[str, ...] = ()
+    # Caller-allocated [m, n] outputs whose rows are the first two dims of a [m / split, split, n] buffer with
+    # any strides (a slice of a concatenation): value -> split. Pointer stores only.
+    row_splits: dict[str, int] = dataclasses.field(default_factory=dict)
     # ATen shape and dtype each input was traced with: the specialization the launcher guards.
     input_shapes: dict[str, tuple[int, ...]] = dataclasses.field(default_factory=dict)
     # Input views: a leaf value (listed in ``inputs``) that reads another input's storage under its own axes.
