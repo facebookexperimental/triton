@@ -82,7 +82,7 @@ DEFAULT = Configs(
         scaled_block_k=(128, 256),
     ),
     decomposition=DecompositionPolicy(
-        split_k=(2, 3, 4, 6, 8),
+        split_k=(2, 3, 4, 6, 8, 16),
         split_k_max_items_per_sm=2,
         h_splits=(1, 2, 4),
         row_epilogue=True,
@@ -122,6 +122,7 @@ DEFAULT = Configs(
         group_m=(8, 32),
         maxnreg=(0, 96),
         epilogue_store=("ring", "desc"),
+        epilogue_warps=(8, 4),
         split_k_base=(Mainloop.TLX_OPS_COLLAB, "ring", 0, 8),
         pdl=True,
         compare_pdl=True,
