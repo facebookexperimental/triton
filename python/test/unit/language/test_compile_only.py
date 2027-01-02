@@ -8,8 +8,17 @@ import triton.language as tl
 from triton.backends.compiler import GPUTarget
 from triton.backends.nvidia.compiler import _max_shared_mem_for_capability
 from triton.compiler import ASTSource
+from triton.compiler.compiler import make_backend
 from triton.compiler.errors import CompileTimeAssertionFailure
 from triton.runtime.driver import driver
+
+
+@pytest.mark.parametrize("target, binding", [
+    (GPUTarget("cuda", 90, 32), "triton.backends.nvidia.nvidia_llvm_codegen"),
+    (GPUTarget("hip", "gfx950", 64), "triton.backends.amd.amd_llvm_codegen"),
+])
+def test_compile_only_llvm_codegen_binding_follows_target(target, binding):
+    assert make_backend(target).llvm_codegen.__name__ == binding
 
 
 @triton.jit
