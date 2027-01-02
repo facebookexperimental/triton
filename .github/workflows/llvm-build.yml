@@ -8,16 +8,26 @@ on:
       - cmake/llvm-build-info.json
       - cmake/amd-llvm-build-info.json
       - third_party/amd/backend/codegen/**
+      - third_party/amd/lib/Target/MFMASchedule/**
+      - third_party/amd/lib/TritonAMDGPUToLLVM/AnchorLDSBases.cpp
+      - third_party/amd/lib/TritonAMDGPUToLLVM/AnchorLDSBases.h
       - include/triton/Tools/LLVMOptions.h
       - lib/Tools/LLVMOptions.cpp
+      - lib/Target/LLVMIR/LLVMIRBreakPhiStruct.cpp
+      - lib/Target/LLVMIR/LLVMPasses.h
   pull_request:
     paths:
       - .github/workflows/llvm-build.yml
       - cmake/llvm-build-info.json
       - cmake/amd-llvm-build-info.json
       - third_party/amd/backend/codegen/**
+      - third_party/amd/lib/Target/MFMASchedule/**
+      - third_party/amd/lib/TritonAMDGPUToLLVM/AnchorLDSBases.cpp
+      - third_party/amd/lib/TritonAMDGPUToLLVM/AnchorLDSBases.h
       - include/triton/Tools/LLVMOptions.h
       - lib/Tools/LLVMOptions.cpp
+      - lib/Target/LLVMIR/LLVMIRBreakPhiStruct.cpp
+      - lib/Target/LLVMIR/LLVMPasses.h
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -72,8 +82,12 @@ jobs:
                 packages.append("llvm")
             if workflow_changed or any(
                 path in {"cmake/amd-llvm-build-info.json", "include/triton/Tools/LLVMOptions.h",
-                         "lib/Tools/LLVMOptions.cpp"}
-                or path.startswith("third_party/amd/backend/codegen/") for path in changed
+                         "lib/Tools/LLVMOptions.cpp", "lib/Target/LLVMIR/LLVMIRBreakPhiStruct.cpp",
+                         "lib/Target/LLVMIR/LLVMPasses.h",
+                         "third_party/amd/lib/TritonAMDGPUToLLVM/AnchorLDSBases.cpp",
+                         "third_party/amd/lib/TritonAMDGPUToLLVM/AnchorLDSBases.h"}
+                or path.startswith(("third_party/amd/backend/codegen/", "third_party/amd/lib/Target/MFMASchedule/"))
+                for path in changed
             ):
                 packages.append("amd-codegen")
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
@@ -136,12 +150,13 @@ jobs:
           echo 'llvm_build_targets=check-mlir install-distribution' >> "$GITHUB_ENV"
         else
           LLVM_INFO=llvm-build/cmake/amd-llvm-build-info.json
-          echo 'llvm_projects=' >> "$GITHUB_ENV"
+          # lld links the HSACO code objects the standalone AMD codegen emits.
+          echo 'llvm_projects=lld' >> "$GITHUB_ENV"
           echo 'llvm_targets=AMDGPU' >> "$GITHUB_ENV"
           echo 'llvm_build_utils=OFF' >> "$GITHUB_ENV"
           echo 'llvm_include_tests=OFF' >> "$GITHUB_ENV"
           echo 'llvm_build_targets=install-distribution' >> "$GITHUB_ENV"
-          echo 'LLVM_DISTRIBUTION_COMPONENTS=llvm-headers;llvm-libraries;cmake-exports' >> "$GITHUB_ENV"
+          echo 'LLVM_DISTRIBUTION_COMPONENTS=llvm-headers;llvm-libraries;cmake-exports;lld-headers;lld-libraries;lld-cmake-exports' >> "$GITHUB_ENV"
         fi
         LLVM_COMMIT_HASH="$(sed -n 's/.*"llvm_hash"[[:space:]]*:[[:space:]]*"\([0-9a-f]*\)".*/\1/p' "${LLVM_INFO}")"
         echo "Found LLVM commit hash: ${LLVM_COMMIT_HASH}"

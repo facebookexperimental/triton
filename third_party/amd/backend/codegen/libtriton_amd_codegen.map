@@ -1,0 +1,13 @@
+{
+  global:
+    triton_amdgpu_assemble;
+    triton_amdgpu_compile;
+    triton_amdgpu_free;
+    triton_amdgpu_link;
+    triton_amdgpu_optimize_module;
+    triton_amdgpu_revision;
+    triton_amdgpu_translate_mir_to_asm;
+    triton_amdgpu_translate_to_mir;
+  local:
+    *;
+};
