@@ -69,6 +69,9 @@ class GemmConfig:
     maxnreg: int = 0
     # TMA output stores: "ring" stages through two SMEM buffers; "desc" stores registers via the descriptor.
     epilogue_store: str = "ring"
+    # Warps of the epilogue (the default task, so the launch's): more warps hide the latency of long pointwise
+    # chains (erf, exp) on the accumulator.
+    epi_warps: int = 4
     # STREAM: split the bound axis H across this many programs per row block; fp32 partials of GEMM2's
     # accumulator and of the row reductions are combined by a second kernel that runs the deferred epilogue.
     h_splits: int = 1
@@ -201,23 +204,59 @@ def deferred(prog: Program, c: str, full_row: bool = False, split: bool = False)
         # A narrowing cast stays: cutting after it stores fewer bytes.
         narrowing = isinstance(op, Map) and op.fn == "cast" and \
             op.dtype.itemsize < prog.values[op.args[0]].dtype.itemsize
+        # Maps that combine ``c`` with other contractions run in a row kernel; the maps feeding only them move too.
         if (isinstance(op, Map) and near[op.out] == {c} and op.out not in out and op.out not in prog.outputs
-                and not narrowing and users and all(u.out in out for u in users)):
+                and not narrowing and users
+                and all(u.out in out or (not isinstance(u, Contract) and near[u.out] > near[op.out]) for u in users)):
             out.add(op.out)
     return out
 
 
-def region(prog: Program, c: str, full_row: bool = False, split: bool = False) -> list[Map | Reduce]:
+def region(prog: Program, c: str, full_row: bool = False, split: bool = False,
+           riders: bool = False) -> list[Map | Reduce]:
     """Ops fed by ``c`` and no other contraction, plus the input-only maps they use; deferred ops excluded.
-    Reductions appear only with ``full_row`` (see ``deferred``)."""
+    Reductions appear only with ``full_row`` (see ``deferred``). With ``riders`` (a single-GEMM epilogue), also
+    the operands that ride it (``epilogue_riders``)."""
     near = nearest_contracts(prog)
     late = deferred(prog, c, full_row, split)
     fixed = reduced(prog)
     need = {op.out for op in prog.ops if isinstance(op, (Map, Reduce)) and near[op.out] == {c} and op.out not in late}
+    if riders and not (full_row or split):
+        need.update(epilogue_riders(prog, c))
     for op in reversed(prog.ops):
         if op.out in need:
             need.update(i for i in op.inputs if isinstance(prog.producer(i), Map) and not near[i] and i not in fixed)
     return [op for op in prog.ops if op.out in need]
+
+
+def _riders(prog: Program) -> dict[str, str]:
+    """Input-only contraction operands over a contraction ``c``'s output axes that reuse maps of ``c``'s epilogue
+    and are read only by later contractions: rider -> ``c``, the first such contraction. E.g. GELU(h), the dW
+    operand, beside the GELU'(h) epilogue of the dgelu GEMM."""
+    # Memoized per op list (``region`` asks on every call); the memo keeps the ops alive, so ids stay unique.
+    memo = prog.__dict__.get("_riders_memo")
+    if memo is not None and len(memo[0]) == len(prog.ops) and all(a is b for a, b in zip(memo[0], prog.ops)):
+        return memo[1]
+    near, fixed = nearest_contracts(prog), reduced(prog)
+    order = [k.out for k in prog.contracts()]
+    out: dict[str, str] = {}
+    for i, c in enumerate(order):
+        free = {op.out for op in region(prog, c) if not near[op.out]}
+        for op in prog.ops:
+            v = op.out
+            if (not isinstance(op, Map) or v in out or v in free or near[v] or v in fixed or v in prog.outputs
+                    or set(prog.values[v].axes) != set(prog.values[c].axes)):
+                continue
+            users = prog.users(v)
+            if users and all(isinstance(u, Contract) and order.index(u.out) > i for u in users) and \
+                    {o.out for o in _with_free_maps(prog, [op], near)} & free:
+                out[v] = c
+    prog.__dict__["_riders_memo"] = (list(prog.ops), out)
+    return out
+
+
+def epilogue_riders(prog: Program, c: str) -> list[str]:
+    return [v for v, k in _riders(prog).items() if k == c]
 
 
 def region_sinks(prog: Program, c: str, ops: list[Map]) -> list[str]:
@@ -484,7 +523,7 @@ def _sliced_epilogue(task: Task, prog: Program, roles: AxisRoles, c: str, stored
                      descs: dict[str, tuple[str, list[int]]], prefetch: Channel | None = None,
                      acc: tuple[Channel, str] | None = None, batch: tuple[str, ...] = (),
                      stage_alias: Buffer | None = None, desc_store: bool = False, full_row: bool = False,
-                     cluster: int = 1, row_mask: bool = False) -> TileContext:
+                     cluster: int = 1, row_mask: bool = False, riders: bool = False) -> TileContext:
     """TMEM accumulator -> ``slices`` column slices -> pointwise region -> stores.
 
     Outputs laid out [m, n] go out through two alternating SMEM buffers and TMA
@@ -502,7 +541,7 @@ def _sliced_epilogue(task: Task, prog: Program, roles: AxisRoles, c: str, stored
     ``row_mask`` predicates row-indexed pointer accesses on ``rows < M`` (ragged tiles).
     """
     w = task.body
-    ops = region(prog, c, full_row)
+    ops = region(prog, c, full_row, riders=riders)
     sinks = [v for v in region_sinks(prog, c, ops) if v in stored]
     rows_env: dict[str, str] = {}
     reduces = [op for op in ops if isinstance(op, Reduce)]
@@ -682,10 +721,10 @@ def single_gemm(prog: Program, c: Contract, cfg: GemmConfig, stored: list[str], 
             slot = g.acc_ch.wait(w, "it")
             _sliced_epilogue(epi.task, prog, r, c.out, stored, hbm, f"acc_tmem[{slot}]", "row0", "col0", cfg.block_m,
                              sw, cfg.epi_slices, "it", smem, descs, prefetch, (g.acc_ch, slot),
-                             desc_store=cfg.epilogue_store == "desc", full_row=cfg.row_epilogue)
+                             desc_store=cfg.epilogue_store == "desc", full_row=cfg.row_epilogue, riders=True)
         w("tlx.async_descriptor_store_wait(0)")
 
-    epi = Role(Task("epilogue", 4, default=True), [],
+    epi = Role(Task("epilogue", cfg.epi_warps, default=True), [],
                [(g.acc_ch, (tiles, ))] + ([(prefetch, pre_dom)] if prefetch else []), epilogue)
     after = [Role(load_epi, [(prefetch, pre_dom)], [], lambda w: None)] if load_epi else []
     comp = compose([g], [epi], [prefetch] if prefetch else [], after)
@@ -696,8 +735,9 @@ def single_gemm(prog: Program, c: Contract, cfg: GemmConfig, stored: list[str], 
     prologue = Writer()
     prologue("pid = tl.program_id(0)")
     launch = _finish(
-        prog, name, g.tma, hbm, [v for v in stored if f"{v}_desc" not in descs], region(prog, c.out, cfg.row_epilogue),
-        comp.buffers + [b for b in smem if b not in comp.buffers], comp.channels, comp.tasks, prologue, {
+        prog, name, g.tma, hbm, [v for v in stored if f"{v}_desc" not in descs],
+        region(prog, c.out, cfg.row_epilogue, riders=True), comp.buffers + [b for b in smem if b not in comp.buffers],
+        comp.channels, comp.tasks, prologue, {
             "BM": cfg.block_m, "BN": cfg.block_n, "BK": cfg.block_k, "K_TILES": prog.axes[r.k] // cfg.block_k,
             "NUM_TILES": num_tiles, "NUM_PID_M": pid_m, "NUM_PID_IN_GROUP": group_m * pid_n, "GROUP_M": group_m,
             "NUM_SMS": num_sms()
@@ -707,6 +747,7 @@ def single_gemm(prog: Program, c: Contract, cfg: GemmConfig, stored: list[str], 
         launch.args.insert(len(launch.descriptors), d)
         launch.descriptors[d] = spec
     launch.kernel.maxnreg = cfg.maxnreg
+    launch.kernel.num_warps = cfg.epi_warps
     launch.kernel.links = [link.text() for link in comp.links]
     return launch
 
@@ -715,7 +756,7 @@ def _prefetch_role(prog: Program, c: Contract, r: AxisRoles, cfg: GemmConfig, sw
                    tile_map: list[str], tile_end: list[str], smem: list[Buffer],
                    descs: dict[str, tuple[str, list[int]]]) -> tuple[Channel | None, Task | None]:
     """Producer role that TMA-loads the epilogue's [m, n] tile inputs, one slice per slot."""
-    pre = (_prefetchable(prog, region(prog, c.out), r)
+    pre = (_prefetchable(prog, region(prog, c.out, riders=True), r)
            if cfg.prefetch_epilogue and not cfg.row_epilogue and cfg.split_k == 1 else [])
     if not pre:
         return None, None
@@ -957,7 +998,7 @@ def single_gemm_tlx_ops(prog: Program, c: Contract, cfg: GemmConfig, stored: lis
     pid_m_padded = -(-(-(-m // cfg.block_m)) // nc) * nc if scaled else -(-m // cfg.block_m // nc) * nc
     single_wave = pid_m_padded * (n // cfg.block_n) <= num_sms()
 
-    epi = Task("epilogue", 4, default=True)
+    epi = Task("epilogue", cfg.epi_warps, default=True)
     hbm: set[str] = set()
     w = epi.body
     if rc > 1:
@@ -976,7 +1017,7 @@ def single_gemm_tlx_ops(prog: Program, c: Contract, cfg: GemmConfig, stored: lis
                                    cfg.block_m, sw, cfg.epi_slices, "it", smem, descs, prefetch, (tmem, slot),
                                    stage_alias=alias, desc_store=cfg.epilogue_store == "desc",
                                    full_row=cfg.row_epilogue, cluster=rc, row_mask=scaled
-                                   and pid_m_padded * cfg.block_m != m)
+                                   and pid_m_padded * cfg.block_m != m, riders=True)
         for line in tile_end:
             w(line)
     w("tlx.async_descriptor_store_wait(0)")
@@ -984,7 +1025,7 @@ def single_gemm_tlx_ops(prog: Program, c: Contract, cfg: GemmConfig, stored: lis
     if ctx.row_pointer_io and ctx.row_mask is None and num_pid_m * cfg.block_m != m:
         raise NotImplementedError("padded pair tiles need TMA for every row-indexed epilogue access")
     if nc == 2 and any(v in stored and f"{v}_desc" not in descs
-                       for v in region_sinks(prog, c.out, region(prog, c.out, cfg.row_epilogue, splits > 1))):
+                       for v in region_sinks(prog, c.out, region(prog, c.out, cfg.row_epilogue, splits > 1, True))):
         raise NotImplementedError("pair MMA epilogues store through TMA only")
     channels = [ring, tmem] + ([prefetch] if prefetch else [])
     tasks = [epi, mma, load] + ([load_epi] if load_epi else [])
@@ -999,8 +1040,9 @@ def single_gemm_tlx_ops(prog: Program, c: Contract, cfg: GemmConfig, stored: lis
         smem.append(Buffer("red_buf", (cfg.block_m, 1), "fp32", Space.SMEM, 2 * rc * len(_region_reduces(prog, c.out))))
     launch = _finish(
         prog, name, [], hbm, [v for v in stored if f"{v}_desc" not in descs],
-        region(prog, c.out, cfg.row_epilogue, splits > 1), [buf_a, buf_b, *ring.buffers[2:], acc] + smem, channels,
-        tasks, prologue, {
+        region(prog, c.out, cfg.row_epilogue, splits > 1, True), [buf_a, buf_b, *ring.buffers[2:], acc] + smem, channels,
+        tasks, prologue,
+        {
             "BM": cfg.block_m, "BN": cfg.block_n, "BK": cfg.block_k, "GROUP_M": group_m, "NUM_SMS": stride, "K_TILES":
             k // cfg.block_k, "NUM_TILES": num_tiles, "NUM_CTAS": nc
         }, (grid, ))
@@ -1029,6 +1071,7 @@ def single_gemm_tlx_ops(prog: Program, c: Contract, cfg: GemmConfig, stored: lis
         launch.kernel.params.append(dim)
         launch.args.append(str((m, n, k)[i]))
     launch.kernel.maxnreg = cfg.maxnreg
+    launch.kernel.num_warps = cfg.epi_warps
     if splits > 1:
         partial = _split_k_partial(prog, c, cfg, name)
         launch.kernel.params.append("part_ptr")
@@ -1811,6 +1854,122 @@ def row_kernel(prog: Program, ops: list, stored: list[str], name: str, cfg: RowC
     return launch
 
 
+def _column_roles(prog: Program, ops: list, partials: dict[str, Partial] | None) -> AxisRoles | None:
+    """Roles of a unit whose reductions run over the leading axis of ``[a, c]`` values (column sums): rows walk
+    ``a``, cols walk ``c``. None when the unit is not one (it then lowers as a row kernel)."""
+    reduces = [op for op in ops if isinstance(op, Reduce)]
+    if not reduces or len({r.axes for r in reduces}) != 1 or len(reduces[0].axes) != 1:
+        return None
+    a = reduces[0].axes[0]
+    if any(r.fn not in ("sum", "mean") or len(prog.values[r.x].axes) != 2 or prog.values[r.x].axes[0] != a
+           for r in reduces):
+        return None
+    c = prog.values[reduces[0].x].axes[1]
+    axes = {x for op in ops for v in (op.out, *op.inputs) for x in prog.values[v].axes}
+    if axes != {a, c} or any(i in (partials or {}) for op in ops for i in op.inputs):
+        return None
+    level, after = _reduction_levels(ops)
+    if any(level[r.out] for r in reduces):
+        return None
+    # Tile outputs are stored before the combine has produced the column sums.
+    if any(after[op.out] and a in prog.values[op.out].axes for op in ops):
+        return None
+    return AxisRoles((), a, c, "")
+
+
+def column_kernels(prog: Program, ops: list, stored: list[str], names: tuple[str, str],
+                   defaults: RowDefaults = DEFAULT.row_defaults) -> list[Launch] | None:
+    """Reductions over the leading axis ``a`` of ``[a, c]`` values, as an ``a``-partitioned kernel and a combine.
+
+    Part ``p`` of the first kernel walks a contiguous range of ``a`` in ``[BM, BN]`` tiles (coalesced along
+    ``c``), stores the per-element sinks, and writes an fp32 partial sum per column. The combine sums the parts
+    in fixed order (the split-K contract), then runs the ops that follow the reductions. None when the extents
+    allow no such partition.
+    """
+    r = _column_roles(prog, ops, None)
+    if r is None:
+        return None
+    m_ext, n_ext = prog.axes[r.m], prog.axes[r.n]
+    bn = next((b for b in (128, 64, 32, 16) if n_ext % b == 0), 0)
+    # Each thread keeps BM * BN / (32 * 8) fp32 running sums; the rows are reduced once, after the walk.
+    bm, col_warps = 64, 8
+    if not bn or m_ext % (2 * bm):
+        return None
+    col_blocks = n_ext // bn
+    # Two waves of ``programs_per_sm``: enough programs to hide load latency, few enough to keep the combine short.
+    target, parts = 2 * defaults.programs_per_sm * num_sms(), 1
+    while 2 * parts * col_blocks <= target and m_ext % (2 * parts * bm) == 0:
+        parts *= 2
+    if parts < 2:
+        return None
+    rows_per_part = m_ext // parts
+    reduces = [op for op in ops if isinstance(op, Reduce)]
+    produced = {op.out for op in ops}
+    for v in {i for op in ops for i in op.inputs} - produced:
+        prog.input_layouts.setdefault(v, prog.values[v].axes)
+    tile_sinks = [v for v in stored if v in produced and r.m in prog.values[v].axes]
+    col_sinks = [v for v in stored if v in produced and r.m not in prog.values[v].axes]
+    part_of = {
+        op.out: Partial(op.out, f"{names[0]}_{op.out}_partials", parts, (n_ext, ),
+                        scale=m_ext if op.fn == "mean" else None)
+        for op in reduces
+    }
+
+    w = Writer()
+    w("part = tl.program_id(0)")
+    w("cols = tl.program_id(1) * BN + tl.arange(0, BN)")
+    for op in reduces:
+        w(f"acc_{op.out} = tl.zeros([BM, BN], tl.float32)")
+    hbm: set[str] = set()
+    with w.block(f"for it in range({rows_per_part // bm}):"):
+        w(f"rows = part * {rows_per_part} + it * BM + tl.arange(0, BM)")
+        ctx = TileContext(prog, r, w, {}, hbm)
+        ctx.emit(_map_closure(ops, [op.x for op in reduces] + tile_sinks, set()))
+        for v in tile_sinks:
+            ctx.store(v)
+        for op in reduces:
+            w(f"acc_{op.out} += ({ctx.ref(op.x)}).to(tl.float32)")
+    for op in reduces:
+        w(f"tl.store({op.out}_ws + part * {n_ext} + cols[None, :], tl.sum(acc_{op.out}, axis=0)[None, :])")
+    in_params, in_args = _ptr_params(prog, sorted(hbm))
+    out_params, out_args = _ptr_params(prog, tile_sinks, "_out")
+    ws = {p.workspace: p.spec() for p in part_of.values()}
+    producer = Launch(
+        PlainKernel(names[0], [f"{v}_ws" for v in part_of] + in_params + out_params, {"BM": bm, "BN": bn, "ROWS": 1}, w,
+                    num_warps=col_warps),
+        list(ws) + in_args + out_args, (parts, col_blocks), {})
+    producer.workspaces = ws
+
+    # The combine walks columns as its rows: a column vector is a [BM, 1] tile, as a partial's block is.
+    rc = AxisRoles((), r.n, r.m, "")
+    w = Writer()
+    w("rows = tl.program_id(0) * BM + tl.arange(0, BM)")
+    env = {}
+    for op in reduces:
+        expr = part_of[op.out].combined(w, f"{op.out}_ws", f"red_{op.out}")
+        w(f"t_{op.out} = ({expr}).to({_TL[prog.values[op.out].dtype]})")
+        env[op.out] = f"t_{op.out}"
+    hbm = set()
+    ctx = TileContext(prog, rc, w, env, hbm)
+    post = _map_closure(ops, col_sinks, set(env))
+    ctx.emit(post)
+    for v in col_sinks:
+        ctx.store(v)
+    in_params, in_args = _ptr_params(prog, sorted(hbm))
+    out_params, out_args = _ptr_params(prog, col_sinks, "_out")
+    combine = Launch(
+        PlainKernel(names[1], [f"{v}_ws" for v in part_of] + in_params + out_params, {"BM": bn, "COMBINE": 1}, w,
+                    num_warps=4),
+        list(ws) + in_args + out_args, (col_blocks, ), {})
+    combine.combines = tuple(part_of.values())
+    combine.workspace_reads = {p.workspace: (1, p.bytes()) for p in part_of.values()}
+    producer.partition = Partition(r.m, m_ext, parts, tuple(part_of.values()),
+                                   f"part = program_id(0): {rows_per_part} contiguous rows of {r.m} per part", names[1],
+                                   tuple(op.fn for op in post))
+    producer.partition.check(producer, combine)
+    return [producer, combine]
+
+
 def _inductor_rows(prog: Program, ops: list, stored: list[str], name: str, partials: dict[str, Partial]) -> Launch:
     """The row unit as an Inductor-generated kernel: same inputs, partials and stored values as ``row_kernel``."""
     produced = {op.out for op in ops}
@@ -1901,16 +2060,32 @@ def lower(prog: Program, strategy: Strategy, limits: DeviceLimits = BLACKWELL_LI
     row_ops: dict[str, tuple[str, ...]] = {}
     # Values a contraction reads through TMA must exist in HBM, even when computed from inputs alone.
     operands = {v for c in contracts for v in c.inputs if prog.producer(v) is not None} | set(prog.outputs)
+    # Operands a single-GEMM epilogue stores (``epilogue_riders``); under any other realization a row kernel does.
+    chained = {k for e in streamed for k in e}
+    ridden = {
+        v
+        for v, k in _riders(prog).items()
+        if k in strategy.configs and k not in chained and (
+            only is None or k in only) and strategy.configs[k].split_k == 1 and not strategy.configs[k].row_epilogue
+    }
 
     def rows_after(key: str) -> list:
         """A row kernel for the ops no kernel absorbed whose contractions are all done: deferred epilogues,
         multi-contraction maps, and reductions over inputs alone (prologue norms). Input-only maps that need no
         reduction are left to the tiles that use them, which recompute them."""
         rest = [
-            op for op in prog.ops
-            if not isinstance(op, Contract) and op.out not in covered and near[op.out] <= done and (
-                near[op.out] or op.out in fixed or op.out in operands)
+            op for op in prog.ops if not isinstance(op, Contract) and op.out not in covered and op.out not in ridden
+            and near[op.out] <= done and (near[op.out] or op.out in fixed or op.out in operands)
         ]
+        # A map waits for the row kernel of its users that combine more contractions, not yet done.
+        ready, wait = {op.out for op in rest}, set()
+        for op in reversed(rest):
+            users = prog.users(op.out)
+            if isinstance(op, Map) and near[op.out] and op.out not in operands and users and all(
+                    u.out in wait or (not isinstance(u, Contract) and u.out not in ready and near[u.out] > near[op.out])
+                    for u in users):
+                wait.add(op.out)
+        rest = [op for op in rest if op.out not in wait]
         if not rest:
             return []
         rest = _with_free_maps(prog, rest, near)
@@ -1926,9 +2101,15 @@ def lower(prog: Program, strategy: Strategy, limits: DeviceLimits = BLACKWELL_LI
                     row_stored.append(v)
                     scratch.append(v)
                     prog.input_layouts[v] = prog.values[v].axes
-            launches.append(
-                row_kernel(prog, group, row_stored, f"torchtlx_next_k{len(launches)}",
-                           strategy.rows.get(key, default_rows), partials, configs.row_defaults))
+            cfg = strategy.rows.get(key, default_rows)
+            names = (f"torchtlx_next_k{len(launches)}", f"torchtlx_next_k{len(launches)}_combine")
+            # Column sums take the partitioned realization; the row options tune the [m, n] walk only.
+            cols = None if cfg.mode == "inductor" or _column_roles(prog, group, partials) is None else \
+                column_kernels(prog, group, row_stored, names, configs.row_defaults)
+            if cols:
+                launches.extend(cols)
+            else:
+                launches.append(row_kernel(prog, group, row_stored, names[0], cfg, partials, configs.row_defaults))
             row_ops[launches[-1].kernel.name] = tuple(op.fn for op in group)
             covered.update(mine)
         return rest
@@ -1950,7 +2131,7 @@ def lower(prog: Program, strategy: Strategy, limits: DeviceLimits = BLACKWELL_LI
             group_ops = stream_partition(prog, c, nxt).ops
         elif nxt is None:
             single = strategy.configs[c.out]
-            group_ops = region(prog, c.out, single.row_epilogue, single.split_k > 1)
+            group_ops = region(prog, c.out, single.row_epilogue, single.split_k > 1, riders=True)
         else:
             group_ops = [o for g in group for o in region(prog, g.out)]
         inside = {o.out for o in group_ops} | {g.out for g in group}
@@ -1965,6 +2146,8 @@ def lower(prog: Program, strategy: Strategy, limits: DeviceLimits = BLACKWELL_LI
                 partials[v] = _split_k_partial(prog, c, strategy.configs[c.out], name)
             elif v in prog.outputs:
                 stored.append(v)
+            elif not near[v] and v not in fixed and v not in operands:
+                continue  # an input-only map: every unit that uses it recomputes it (``region``, ``_with_free_maps``)
             elif any(u.out not in inside for u in prog.users(v)):
                 stored.append(v)
                 scratch.append(v)
