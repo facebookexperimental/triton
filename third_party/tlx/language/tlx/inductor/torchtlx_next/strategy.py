@@ -9,11 +9,14 @@ import math
 
 from ...hw.resources import BLACKWELL_LIMITS, DeviceLimits
 from .lower import (SCALE_TMEM_COLUMNS, GemmConfig, num_sms, _check_recipe, Launch, Lowered, RowConfig, Strategy,
-                    _prefetchable, _tma_storable, deferred, epilogue_riders, lower, region, region_sinks)
+                    _prefetchable, _tma_storable, deferred, epilogue_riders, lower, nearest_contracts, region,
+                    region_sinks)
 from .configs import Configs, CostModel, Mainloop, Residency
 from .default_configs import DEFAULT
-from .rewrite import Guarantee, Numerics, approx_transcendentals, commute_row_scale, uncenter_second_moment
-from .semantic import Program, Reduce
+from .registers import GROUP_ROWS, _tile_inputs, _tile_value, members, on_registers, operand_map, operand_sum, oriented, plain_product, role_regs
+from .rewrite import (Guarantee, Numerics, approx_transcendentals, commute_row_scale, rematerialize, sum_contractions,
+                      uncenter_second_moment)
+from .semantic import Contract, Map, Program, Reduce
 from .tiling import ChainMode, axis_roles, chain_edges
 
 # The machine model's parameters are a Config (``configs.CostModel``); this name keeps older callers working.
@@ -229,6 +232,145 @@ def _single_configs(prog: Program, c, limits: DeviceLimits, configs: Configs = D
     return out
 
 
+def _reg_configs(prog: Program, group: list[Contract], limits: DeviceLimits,
+                 configs: Configs = DEFAULT) -> list[GemmConfig]:
+    """Options of one kernel over ``group`` on register accumulators: tiles, column slices, ring depth, stores,
+    and split K (straight or swapped, with the operand sum that orientation exposes)."""
+    out = []
+    tp, st, sp, dp = configs.tiling, configs.storage, configs.scheduling, configs.decomposition
+    for swap, map_a, pps, bm, bn, bk, sw in itertools.product(
+        (False, True), (True, False), sp.programs_per_sm, tp.block_m, tp.block_n, tp.block_k, tp.epilogue_slice_widths):
+        if bn // sw not in (1, 2, 4) or bn % sw or \
+                map_a and any(operand_map(prog, oriented(c, swap)) is None for c in group):
+            continue
+        if role_regs(bm // GROUP_ROWS, pps, False, bn) is None:
+            continue
+        base = GemmConfig(bm, bn, bk, 2, 1, 1, bn // sw, swap=swap, epi_warps=4, map_a=map_a, programs_per_sm=pps)
+        try:
+            mbs = members(prog, group, base)
+        except NotImplementedError:
+            continue
+        m, n, k = (prog.axes[a] for a in (mbs[0].roles.m, mbs[0].roles.n, mbs[0].roles.k))
+        if n % bn:
+            continue
+        sums = [operand_sum(prog, mb.contract) is not None for mb in mbs]
+        tiles, k_tiles = -(-m // bm) * (n // bn) * len(group), -(-k // bk)
+        leaf = prog.values[mbs[0].a.value].dtype.itemsize
+        slot = (bm * (leaf + sum(prog.values[x.value].dtype.itemsize for x in mbs[0].leaves)) + bn * 2) * bk
+        mapped = bm * bk * 2 * 2 if leaf != 2 else 0
+        groups = bm // GROUP_ROWS
+
+        def fit(fixed: int) -> int:
+            stages = min(st.max_stages, (limits.on_chip_bytes // pps - fixed - mapped - st.smem_headroom) // slot)
+            return stages if stages >= st.min_stages else 0
+
+        fill = num_sms() // tiles
+        splits = {s for s in (fill, *dp.split_k) if s > 1 and tiles * s <= dp.split_k_max_items_per_sm * num_sms()}
+        for s in sorted(splits):
+            # The partial stores convert their layout through SMEM.
+            stages = fit(groups * GROUP_ROWS * sw * 4) if k_tiles >= 2 * s and not mbs[0].terms else 0
+            if stages:
+                out += [
+                    dataclasses.replace(base, stages=stages, split_k=s, prefetch_epilogue=False, operand_sum=x)
+                    for x in ((True, False) if any(sums) else (False, ))
+                ]
+        if swap:
+            continue
+        # Split K completes no epilogue in the tile, and only an [m, n] tile can take its inputs and stores by TMA.
+        full_row = [False] + ([True] if dp.row_epilogue and bn == n and any(
+            deferred(prog, c.out, full_row=True) != deferred(prog, c.out) for c in group) else [])
+        for row, store, pre, group_m in itertools.product(full_row, sp.epilogue_store, (True, False), sp.group_m):
+            cfg = dataclasses.replace(base, row_epilogue=row, epilogue_store=store, prefetch_epilogue=pre,
+                                      group_m=group_m)
+            fetched = [_tile_inputs(prog, mb, cfg) for mb in mbs]
+            if pre and (not any(fetched) or len(group) > 1 or role_regs(groups, pps, True, bn) is None):
+                continue
+            tile = GROUP_ROWS * sw * 2 * groups
+            held = tile * sum(prog.values[v].dtype.itemsize for v in fetched[0])
+            sinks = [[
+                v
+                for v in region_sinks(prog, mb.contract.out, region(prog, mb.contract.out, row, riders=True))
+                if store == "ring" and _tile_value(prog, v, mb.roles)
+            ]
+                     for mb in mbs]
+            held += max(tile * sum(prog.values[v].dtype.itemsize for v in vs) for vs in sinks)
+            # The compiler converts register layouts of pointer-accessed tiles through SMEM scratch.
+            wide = max(prog.values[v].dtype.itemsize for v in prog.outputs)
+            stages = fit(held + (0 if store == "ring" and pre else GROUP_ROWS * sw * groups * wide))
+            if stages:
+                # The mainloops time alike, so the policy's first one that applies stands for all.
+                loops = [ml.mainloop for ml in sp.mainloops if ml.mainloop is Mainloop.OWN or plain_product(mbs, cfg)]
+                out.append(dataclasses.replace(cfg, stages=stages, mainloop=loops[0].value))
+    return out
+
+
+# Instructions per element of the pointwise functions that are not one.
+_FN_COST = {"erf": 25, "exp": 10, "tanh": 15, "sigmoid": 18, "silu": 20, "div": 8, "rsqrt": 4, "sqrt": 4, "cast": 1}
+
+
+def _arith_clk(ops: list, elems: float, warps: int, machine: Machine) -> float:
+    """Clocks of one SM's share of a pointwise chain: a dependent chain issues every few clocks per warp, so few
+    warps leave the SM's four issue slots idle."""
+    per = sum(_FN_COST.get(op.fn, 1) for op in ops if isinstance(op, Map)) + 4
+    return per * elems / num_sms() / (32 * min(4.0, warps * machine.warp_ipc))
+
+
+def _strata(opts: list[GemmConfig]) -> list[GemmConfig]:
+    """The best-ranked option of each structure first (what the kernel absorbs and its tile width), then the rest:
+    the estimate orders configs of one structure better than structures."""
+    first: dict[tuple, GemmConfig] = {}
+    for o in opts:
+        first.setdefault((o.map_a, o.row_epilogue, o.operand_sum, o.split_k > 1, o.block_n), o)
+    heads = list(first.values())
+    return heads + [o for o in opts if not any(o is h for h in heads)]
+
+
+def _reg_estimate(prog: Program, group: list[Contract], cfg: GemmConfig, machine: Machine) -> tuple[float, int]:
+    """Clocks of a register-accumulator kernel: the busier of the SMs' k-steps and HBM, plus split-K's partials."""
+    r = axis_roles(prog, oriented(group[0], cfg.swap))
+    m, n, k = prog.axes[r.m], prog.axes[r.n], prog.axes[r.k] + sum(prog.axes[t[2]] for t in group[0].terms)
+    bm, bn, bk = cfg.block_m, cfg.block_n, cfg.block_k
+    tiles = -(-m // bm) * (n // bn) * len(group) * cfg.split_k
+    steps = -(-(-(-k // bk)) // cfg.split_k)
+    # Every 64-row piece reads the B tile from SMEM.
+    smem = (bm + bn * (bm // GROUP_ROWS)) * bk * 2 / machine.smem_bytes_per_clk
+    kstep = max(2.0 * bm * bn * bk / machine.mma_flops_per_clk * (2.0 if bm < 128 else 1.0), smem,
+                (bm + bn) * bk * 2 / machine.l2_bytes_per_clk)
+    clk = math.ceil(tiles / num_sms()) * steps * kstep
+    # The roles that wait for the wgmmas also run the operand map (once per n tile) and the epilogue.
+    warps = bm // GROUP_ROWS * 4 * cfg.programs_per_sm
+    if cfg.map_a:
+        clk += sum(
+            _arith_clk(operand_map(prog, oriented(c, cfg.swap)).ops, m * k * (n // bn), warps, machine) for c in group)
+    if cfg.split_k == 1:
+        clk += sum(_arith_clk(region(prog, c.out, cfg.row_epilogue, riders=True), m * n, warps, machine) for c in group)
+    to_clk = machine.clock_hz / machine.hbm_bytes_per_s
+    values = {v for c in group for v in c.inputs}
+    if cfg.map_a:
+        for c in (oriented(c, cfg.swap) for c in group):
+            values = values - {c.lhs} | set(operand_map(prog, c).leaves)
+    if cfg.split_k > 1:
+        parts = cfg.split_k * m * n * 4 * 2 * len(group)
+    else:
+        parts = 0
+        for c in group:
+            ops = region(prog, c.out, cfg.row_epilogue, riders=True)
+            values |= set(region_sinks(prog, c.out,
+                                       ops)) | {i
+                                                for o in ops
+                                                for i in o.inputs
+                                                if i in prog.input_layouts}
+    hbm = sum(math.prod(prog.axes[a] for a in prog.values[v].axes) * prog.values[v].dtype.itemsize for v in values)
+    late = 0.0 if cfg.row_epilogue or cfg.split_k > 1 else sum(_deferred_clk(prog, c, machine) for c in group)
+    # A sum left to its own kernel reads the operand again.
+    own_sums = 0 if cfg.operand_sum else sum(
+        math.prod(prog.axes[a]
+                  for a in prog.values[c.lhs].axes) * 2
+        for c in (oriented(c, cfg.swap) for c in group)
+        if operand_sum(prog, c) is not None)
+    return max(clk, hbm * to_clk) + (parts + own_sums) * to_clk + late, -cfg.stages
+
+
 def _stream_configs(prog: Program, p, q, limits: DeviceLimits,
                     configs: Configs = DEFAULT) -> list[tuple[GemmConfig, GemmConfig, int, int, str]]:
     """(GEMM1 config, GEMM2 config, accumulator depth, hidden depth, recipe id) per STREAM option, recipe by
@@ -401,8 +543,53 @@ def mode_assignments(prog: Program) -> list[dict[tuple[str, str], ChainMode]]:
     return out
 
 
+def groupings(prog: Program, limits: DeviceLimits, configs: Configs = DEFAULT) -> list[tuple[tuple[str, ...], ...]]:
+    """Which contractions share a kernel: none, or every run of contractions that read one operand, have one
+    shape and are ready together (register accumulators only)."""
+    size = configs.decomposition.max_group
+    if not on_registers(limits) or size < 2:
+        return [()]
+    near = nearest_contracts(prog)
+    contracts, groups, taken = prog.contracts(), [], set()
+    probe = GemmConfig(64, 64, 64, 2)
+    for i, c in enumerate(contracts):
+        if c.out in taken:
+            continue
+        for side in ("lhs", "rhs"):
+            run = [c]
+            for d in contracts[i + 1:]:
+                if len(run) == size or d.out in taken or getattr(d, side) != getattr(c, side):
+                    continue
+                # Ready together: no member needs a contraction from the group's position on.
+                if any(near[x] - {e.out for e in contracts[:i]} for e in (c, d) for x in e.inputs):
+                    continue
+                try:
+                    members(prog, [*run, d], probe)
+                except NotImplementedError:
+                    continue
+                run.append(d)
+            if len(run) > 1:
+                groups.append(tuple(x.out for x in run))
+                taken.update(groups[-1])
+                break
+    return [(), tuple(groups)] if groups else [()]
+
+
+def prepare(prog: Program, limits: DeviceLimits) -> Program:
+    """The Program as the target's lowering wants it (exact): register accumulators recompute tiles from vectors."""
+    return rematerialize(prog) if on_registers(limits) else prog
+
+
+def shapes(prog: Program, limits: DeviceLimits, configs: Configs = DEFAULT) -> list[tuple[dict, tuple]]:
+    """Every (chain modes, contraction groups) pair the search tunes; STREAM and SLAB need TMEM accumulators."""
+    modes = mode_assignments(prog)
+    if on_registers(limits):
+        modes = [m for m in modes if all(x is ChainMode.MATERIALIZE for x in m.values())]
+    return [(m, g) for m in modes for g in groupings(prog, limits, configs)]
+
+
 def units(prog: Program, mode_map: dict[tuple[str, str], ChainMode], limits: DeviceLimits = BLACKWELL_LIMITS,
-          configs: Configs = DEFAULT) -> list[Unit]:
+          configs: Configs = DEFAULT, groups: tuple[tuple[str, ...], ...] = ()) -> list[Unit]:
     contracts = {c.out: c for c in prog.contracts()}
     streamed = [k for k, m in mode_map.items() if m is not ChainMode.MATERIALIZE]
     cm = configs.cost
@@ -417,7 +604,14 @@ def units(prog: Program, mode_map: dict[tuple[str, str], ChainMode], limits: Dev
                       key=lambda o: _stream_estimate(prog, contracts[p], contracts[q], o, cm))
         out.append(
             Unit((p, q), [Option({p: c1, q: c2}, d_acc, d_hid, recipe=rid) for c1, c2, d_acc, d_hid, rid in opts]))
-    for n in contracts:
+    if on_registers(limits):
+        grouped = {n for g in groups for n in g}
+        for names in (*groups, *((n, ) for n in contracts if n not in grouped)):
+            cs = [contracts[n] for n in names]
+            opts = sorted(_reg_configs(prog, cs, limits, configs), key=lambda cfg: _reg_estimate(prog, cs, cfg, cm))
+            opts = _strata(opts)
+            out.append(Unit(names, [Option(dict.fromkeys(names, cfg)) for cfg in opts]))
+    for n in contracts if not on_registers(limits) else ():
         if not any(n in pq for pq in streamed):
             rows = _deferred_clk(prog, contracts[n], cm)
             rn = axis_roles(prog, contracts[n])
@@ -457,7 +651,8 @@ def _row_configs(prog: Program, c: str, configs: Configs = DEFAULT) -> list[RowC
     return out
 
 
-def assemble(mode_map: dict[tuple[str, str], ChainMode], picks: list[Option], configs: Configs = DEFAULT) -> Strategy:
+def assemble(mode_map: dict[tuple[str, str], ChainMode], picks: list[Option], configs: Configs = DEFAULT,
+             groups: tuple[tuple[str, ...], ...] = ()) -> Strategy:
     gemms: dict[str, GemmConfig] = {}
     acc1, hid = 1, 1
     rows: dict[str, RowConfig] = {}
@@ -465,13 +660,13 @@ def assemble(mode_map: dict[tuple[str, str], ChainMode], picks: list[Option], co
     for o in picks:
         gemms.update(o.configs)
         rows.update(o.rows)
-        if len(o.configs) == 2:
+        if len(o.configs) == 2 and tuple(o.configs) not in groups:
             acc1, hid = o.acc1_depth, o.hidden_depth
             if o.recipe:
                 recipes[tuple(o.configs)] = o.recipe
     note = ", ".join(f"{p}->{q}:{m.value}" for (p, q), m in mode_map.items())
     return Strategy(gemms, mode_map, acc1_depth=acc1, hidden_depth=hid, pdl=configs.scheduling.pdl, note=note,
-                    rows=rows, recipes=recipes)
+                    rows=rows, recipes=recipes, groups=tuple(g for g in groups if set(g) <= set(gemms)))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -493,12 +688,12 @@ def candidates(prog: Program, limits: DeviceLimits = BLACKWELL_LIMITS, per_unit:
     """Lowerable strategies from each unit's ``per_unit`` best options, best estimate first."""
     per_unit = configs.search.candidates_per_unit if per_unit is None else per_unit
     out = []
-    for mode_map in mode_assignments(prog):
-        unit_list = units(prog, mode_map, limits, configs)
+    for mode_map, groups in shapes(prog, limits, configs):
+        unit_list = units(prog, mode_map, limits, configs, groups)
         # Row kernels keep their default here; coordinate search tunes them.
         for picks in itertools.product(*(u.options[:per_unit if u.options and u.options[0].configs else 1]
                                          for u in unit_list)):
-            s = assemble(mode_map, list(picks), configs)
+            s = assemble(mode_map, list(picks), configs, groups)
             lowered = _lower_ok(prog, s, limits, configs)
             if lowered is not None:
                 out.append(Candidate(s, lowered, estimate_s(lowered, configs.cost)))
@@ -507,15 +702,39 @@ def candidates(prog: Program, limits: DeviceLimits = BLACKWELL_LIMITS, per_unit:
 
 
 def _unit_ok(prog: Program, mode_map: dict[tuple[str, str], ChainMode], o: Option, limits: DeviceLimits,
-             configs: Configs = DEFAULT) -> bool:
+             configs: Configs = DEFAULT, groups: tuple = ()) -> bool:
     if not o.configs:
         # A row kernel option: it lowers with its contraction's kernel, so measurement decides.
         return True
     try:
-        lower(prog, assemble(mode_map, [o], configs), limits, only=set(o.configs), configs=configs)
+        lower(prog, assemble(mode_map, [o], configs, groups), limits, only=set(o.configs), configs=configs)
         return True
     except NotImplementedError:
         return False
+
+
+def _twins(prog: Program, unit_list: list[Unit], limits: DeviceLimits) -> list[int]:
+    """Per unit, the first unit that computes the same thing on other tensors (itself if none): it takes that
+    unit's pick instead of a search of its own. Register accumulators only."""
+    contracts = {c.out: c for c in prog.contracts()}
+    first: dict[tuple, int] = {}
+    out = []
+    for i, u in enumerate(unit_list):
+        key: tuple = (i, )
+        if on_registers(limits) and all(n in contracts for n in u.names):
+            key = tuple((*(prog.axes[a]
+                           for r in [axis_roles(prog, contracts[n])]
+                           for a in (r.m, r.n, r.k)),
+                         *((prog.input_layouts.get(v) or prog.values[v].axes) == prog.values[v].axes
+                           for v in contracts[n].inputs), len(contracts[n].terms),
+                         tuple(op.fn
+                               for op in region(prog, n, riders=True)), tuple(op.fn
+                                                                              for op in prog.ops
+                                                                              if n in op.inputs))
+                        for n in u.names)
+            key += tuple(next(iter(o.configs.values())) for o in u.options)
+        out.append(first.setdefault(key, i))
+    return out
 
 
 def _one_axis_apart(a: Option, b: Option) -> bool:
@@ -529,8 +748,8 @@ def _one_axis_apart(a: Option, b: Option) -> bool:
     return diffs + (a.rows != b.rows) == 1
 
 
-def _refine(i: int, space: list[Option], picks: list[Option], cur: float, mode_map, measure, configs: Configs,
-            log) -> tuple[float, list[Option]]:
+def _refine(i: int, space: list[Option], picks: list[Option], cur: float, mode_map, measure, configs: Configs, log,
+            groups: tuple = (), follow=lambda picks: picks) -> tuple[float, list[Option]]:
     """Local search on unit ``i``: measure the pick's untried one-axis neighbors (best estimate first) within the
     budget, move to the fastest if it beats the pick, and repeat from there."""
     budget, tried = configs.search.refine_per_unit, {id(picks[i])}
@@ -542,8 +761,8 @@ def _refine(i: int, space: list[Option], picks: list[Option], cur: float, mode_m
         for o in near:
             tried.add(id(o))
             budget -= 1
-            trial = picks[:i] + [o] + picks[i + 1:]
-            s = assemble(mode_map, trial, configs)
+            trial = follow(picks[:i] + [o] + picks[i + 1:])
+            s = assemble(mode_map, trial, configs, groups)
             t = measure(s)
             if log is not None:
                 log(s, t)
@@ -566,19 +785,34 @@ def coordinate_search(prog: Program, measure, per_unit: int | None = None, limit
     per_unit = configs.search.measured_per_unit if per_unit is None else per_unit
     sweeps = configs.search.sweeps if sweeps is None else sweeps
     best: tuple[Strategy, float] | None = None
-    for mode_map in mode_assignments(prog):
-        spaces = [[o
-                   for o in u.options
-                   if _unit_ok(prog, mode_map, o, limits, configs)]
-                  for u in units(prog, mode_map, limits, configs)]
+    starts = (False, True) if on_registers(limits) else (False, )
+    for (mode_map, groups), maps_first in itertools.product(shapes(prog, limits, configs), starts):
+        unit_list = units(prog, mode_map, limits, configs, groups)
+        spaces = [[o for o in u.options if _unit_ok(prog, mode_map, o, limits, configs, groups)] for u in unit_list]
         if not all(spaces):
             continue
+        twin = _twins(prog, unit_list, limits)
+        if on_registers(limits) and maps_first:
+            mapped = [[o for o in s if any(c.map_a for c in o.configs.values())] for s in spaces]
+            if not any(mapped):
+                continue
+            # An operand several units read stays out of HBM only if all of them map it: no single unit gains by it.
+            spaces = [m + [o for o in s if not any(o is x for x in m)] for m, s in zip(mapped, spaces)]
+
+        def follow(chosen: list[Option]) -> list[Option]:
+            """The picks with every twin on its original's config."""
+            return [
+                p if twin[i] == i else dataclasses.replace(
+                    p, configs=dict.fromkeys(p.configs, next(iter(chosen[twin[i]].configs.values()))))
+                for i, p in enumerate(chosen)
+            ]
+
         # Start each unit from its best-ranked option that actually compiles and runs.
-        picks, cur = [space[0] for space in spaces], float("inf")
+        picks, cur = follow([space[0] for space in spaces]), float("inf")
         for i, space in enumerate(spaces):
-            for o in space[:per_unit]:
-                trial = picks[:i] + [o] + picks[i + 1:]
-                t = measure(assemble(mode_map, trial, configs))
+            for o in space[:per_unit] if twin[i] == i else ():
+                trial = follow(picks[:i] + [o] + picks[i + 1:])
+                t = measure(assemble(mode_map, trial, configs, groups))
                 if t < float("inf"):
                     picks, cur = trial, t
                     break
@@ -589,13 +823,13 @@ def coordinate_search(prog: Program, measure, per_unit: int | None = None, limit
             # count against the per-unit budget, so infeasible configs cannot crowd out feasible ones.
             for i, space in enumerate(spaces):
                 tried = 0
-                for o in space:
+                for o in space if twin[i] == i else ():
                     if tried >= per_unit:
                         break
                     if o is picks[i]:
                         continue
-                    trial = picks[:i] + [o] + picks[i + 1:]
-                    s = assemble(mode_map, trial, configs)
+                    trial = follow(picks[:i] + [o] + picks[i + 1:])
+                    s = assemble(mode_map, trial, configs, groups)
                     t = measure(s)
                     if log is not None:
                         log(s, t)
@@ -603,8 +837,9 @@ def coordinate_search(prog: Program, measure, per_unit: int | None = None, limit
                     if t < cur:
                         cur, picks = t, trial
         for i, space in enumerate(spaces):
-            cur, picks = _refine(i, space, picks, cur, mode_map, measure, configs, log)
-        s = assemble(mode_map, picks, configs)
+            if twin[i] == i:
+                cur, picks = _refine(i, space, picks, cur, mode_map, measure, configs, log, groups, follow)
+        s = assemble(mode_map, picks, configs, groups)
         if best is None or cur < best[1]:
             best = (s, cur)
     if best is None:
@@ -624,8 +859,8 @@ def check_configs(configs: Configs) -> None:
 
 # The rewrites the core implements, by ``configs.RewriteRule.id``.
 _REWRITES = {
-    "commute_row_scale": commute_row_scale, "uncenter_second_moment": uncenter_second_moment, "approx_transcendentals":
-    approx_transcendentals
+    "sum_contractions": sum_contractions, "commute_row_scale": commute_row_scale, "uncenter_second_moment":
+    uncenter_second_moment, "approx_transcendentals": approx_transcendentals
 }
 
 
