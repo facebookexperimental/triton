@@ -279,6 +279,115 @@ def uncenter_second_moment(prog: Program, require_rounded_source: bool = True) -
     ]
 
 
+def _rounded_contraction(prog: Program, v: str | float | int) -> Contract | None:
+    """The contraction behind ``v = fp32(bf16(contract))`` (or ``fp32`` directly) when nothing else reads it."""
+    for _ in range(2):
+        op = prog.producer(v) if isinstance(v, str) else None
+        if not (isinstance(op, Map) and op.fn == "cast") or len(prog.users(v)) != 1 or v in prog.outputs:
+            break
+        v = op.args[0]
+    op = prog.producer(v) if isinstance(v, str) else None
+    ok = isinstance(op, Contract) and not op.scales and len(prog.users(v)) == 1 and v not in prog.outputs
+    return op if ok else None
+
+
+def sum_contractions(prog: Program) -> list[Rewrite]:
+    """``x + round(a1 @ b1) + round(a2 @ b2) + ...`` -> ``x + (a1 @ b1 + a2 @ b2 + ...)`` in one accumulator.
+
+    Legality: the products have the same output axes and each result has one use, the sum. The gradients that reach
+    one residual through several projections (Q, K and V) have this form. ``ROUNDING_POINT_MOVED``: every product
+    loses its own 16-bit rounding, so each element is at most those roundings away: ``BOUNDED``.
+    """
+    new = _clone(prog)
+    merged = []
+    while True:
+        chain: list[tuple[Map, Contract]] = []
+        for op in reversed(new.ops):
+            chain, cur = [], op
+            # Walk an fp32 add chain from its last add down.
+            while isinstance(cur, Map) and cur.fn == "add" and new.values[cur.out].dtype == torch.float32:
+                pick = next(((i, c) for i in (1, 0) for c in [_rounded_contraction(new, cur.args[i])] if c), None)
+                if pick is None or (chain and new.values[pick[1].out].axes != new.values[chain[0][1].out].axes):
+                    break
+                chain.append((cur, pick[1]))
+                rest = cur.args[1 - pick[0]]
+                nxt = new.producer(rest) if isinstance(rest, str) else None
+                if nxt is None or rest in new.outputs or len(new.users(rest)) != 1:
+                    break
+                cur = nxt
+            if len(chain) > 1:
+                break
+        if len(chain) < 2:
+            break
+        chain.reverse()
+        first, last = chain[0], chain[-1]
+        base = next(a for a in first[0].args if _rounded_contraction(new, a) is not first[1])
+        head, *more = [c for _, c in chain]
+        acc = new.fresh("sum_acc")
+        new.values[acc] = Value(acc, new.values[head.out].axes, torch.float32)
+        terms = tuple((c.lhs, c.rhs, c.reduce_axes[0]) for c in more) + tuple(t for c in (head, *more) for t in c.terms)
+        merged.append(f"{len(chain)} products into {last[0].out}")
+        _replace_op(new, last[0].out, [
+            Contract(acc, head.lhs, head.rhs, head.reduce_axes, terms=terms),
+            Map(last[0].out, "add", (base, acc)),
+        ])
+        new.prune()
+    if not merged:
+        return []
+    _toposort(new)
+    return [Rewrite("sum_contractions", new, Numerics.ROUNDING_POINT_MOVED, "; ".join(merged), Guarantee.BOUNDED)]
+
+
+def rematerialize(prog: Program) -> Program:
+    """Recompute, in every tile that reads them, the maps that depend on a reduction only through vectors.
+
+    ``xhat = (x - mean) * rstd`` read by a later contraction's epilogue is an [m, n] value of the size of its
+    source; ``x``, ``mean`` and ``rstd`` cost less HBM traffic. Exact: each user gets the same ops. Only values
+    with no contraction upstream are cloned, and only for users that have one.
+    """
+    new = _clone(prog)
+    near: dict[str, bool] = dict.fromkeys(new.inputs, False)
+    reduced: dict[str, bool] = dict.fromkeys(new.inputs, False)
+    for op in new.ops:
+        near[op.out] = isinstance(op, Contract) or any(near[i] for i in op.inputs)
+        reduced[op.out] = isinstance(op, Reduce) or any(reduced[i] for i in op.inputs)
+    tile = {
+        op.out
+        for op in new.ops
+        if isinstance(op, Map) and not near[op.out] and reduced[op.out] and len(new.values[op.out].axes) == 2
+    }
+    clones: dict[str, str] = {}
+
+    def clone(v: str, out: list) -> str:
+        """``v`` recomputed from inputs and vectors; a vector or an input is read as it is."""
+        op = new.producer(v)
+        if v in clones or not isinstance(op, Map) or len(new.values[v].axes) < 2:
+            return clones.get(v, v)
+        args = tuple(clone(a, out) if isinstance(a, str) else a for a in op.args)
+        name = new.fresh(f"re_{v}_")
+        new.values[name] = dataclasses.replace(new.values[v], name=name)
+        out.append(dataclasses.replace(op, out=name, args=args))
+        clones[v] = name
+        return name
+
+    ops = []
+    for op in new.ops:
+        if isinstance(op, (Map, Reduce)) and near[op.out] and any(i in tile for i in op.inputs):
+            made: list = []
+            if isinstance(op, Map):
+                args = tuple(clone(a, made) if a in tile else a for a in op.args)
+                op = dataclasses.replace(op, args=args)
+            else:
+                op = dataclasses.replace(op, x=clone(op.x, made))
+            ops += made
+        ops.append(op)
+    new.ops = ops
+    new.remat = {c for v, c in clones.items()}
+    new.prune()
+    new.remat &= {op.out for op in new.ops}
+    return new
+
+
 def _toposort(prog: Program) -> None:
     done = set(prog.inputs)
     pending = list(prog.ops)

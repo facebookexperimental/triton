@@ -165,7 +165,8 @@ class Task:
 
     def header(self) -> str:
         if self.default:
-            return 'with tlx.async_task("default"):'
+            regs = f", num_regs={self.num_regs}" if self.num_regs else ""
+            return f'with tlx.async_task("default"{regs}):'
         regs = f", num_regs={self.num_regs}" if self.num_regs else ""
         rep = f", replicate={self.replicate}" if self.replicate > 1 else ""
         return f"with tlx.async_task(num_warps={self.num_warps}{rep}{regs}):"
@@ -230,6 +231,8 @@ class KernelIR:
         for b in sorted(self.buffers, key=lambda b: (b.space is Space.TMEM, b.alias is not None)):
             if b.alias is not None:
                 w(f"{b.name} = {b.alias}")
+                continue
+            if b.space is Space.REG:
                 continue
             storage = ", tlx.storage_kind.tmem" if b.space is Space.TMEM else ""
             w(f"{b.name} = tlx.local_alloc({b.shape}, {b.tl_dtype}, {b.depth}{storage})")
