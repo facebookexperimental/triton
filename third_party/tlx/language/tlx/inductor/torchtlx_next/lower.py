@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import dataclasses
+import math
 
 import torch
 
@@ -22,7 +23,8 @@ from .configs import CompositionRecipe, Configs, Mainloop, Residency, RowDefault
 from .default_configs import DEFAULT, SLAB_RESIDENT_CHAIN, STREAM_CONTRACTION_CHAIN
 from .compose import (_DT, OnChip, Operand, Pieces, Role, Seq, bind, compose, instantiate_gemm, linear,
                       replace_operand_source, walk)
-from . import inductor
+from . import gfx950, inductor
+from .row_block import BlockConfig, row_block
 from .schedule import Channel, ExternalKernel, KernelIR, PlainKernel, Task, Writer
 from .partition import Partial, Partition
 from .semantic import MX_E4M3_E8M0_32_BLOCKED, Contract, Map, Program, Reduce
@@ -122,6 +124,8 @@ class Strategy:
     recipes: dict[tuple[str, str], str] = dataclasses.field(default_factory=dict)
     # Register accumulators only: contractions that share an operand and run in one kernel, under one config.
     groups: tuple[tuple[str, ...], ...] = ()
+    # gfx950: the whole Program as one kernel over blocks of rows (``row_block``); nothing else here applies then.
+    block: BlockConfig | None = None
 
 
 @dataclasses.dataclass
@@ -146,6 +150,8 @@ class Launch:
     desc_views: dict[str, str] = dataclasses.field(default_factory=dict)
     # Bytes per MMA operand element (1 for FP8 data), for the cost model.
     operand_bytes: int = 2
+    # Host statements run before the launch (operand checks beyond the traced shapes and dtypes).
+    checks: list[str] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass
@@ -154,8 +160,12 @@ class Lowered:
     launches: list[Launch]
     # Internal values written to HBM between kernels, allocated in value-axis order.
     scratch: list[str]
-    # The arch the kernels are specialized to ("sm100" or "sm90"): it selects the emitted roles and the guard.
+    # The arch the kernels are specialized to ("sm100", "sm90" or "gfx950"): it selects the emitted roles and the guard.
     arch: str = "sm100"
+    # Values that live in a buffer the plan's runtime owns: value -> host expression.
+    placed: dict[str, str] = dataclasses.field(default_factory=dict)
+    # ``_rt`` in the launcher (``comm.CommRuntime``).
+    runtime: object = None
 
 
 # ---------------------------------------------------------------------------
@@ -176,7 +186,7 @@ def reduced(prog: Program) -> set[str]:
     """Values that depend on a reduction: no tile can recompute them, so they come from HBM."""
     out: set[str] = set()
     for op in prog.ops:
-        if isinstance(op, Reduce) or any(i in out for i in op.inputs):
+        if isinstance(op, Reduce) or op.out in prog.pinned or any(i in out for i in op.inputs):
             out.add(op.out)
     return out
 
@@ -382,6 +392,10 @@ _UNARY = {
     "erf": "tl.math.erf({})",
     "silu": "(({0}) * tl.sigmoid({0}))",
     "sigmoid_approx": "_sigmoid_approx({})",
+    "gelu_fast": "_amd.gelu(({}).to(tl.float32))",
+    "gelu_grad_fast": "_amd.gelu_grad(({}).to(tl.float32))",
+    "silu_fast": "_amd.silu(({}).to(tl.float32))",
+    "sigmoid_fast": "_amd.sigmoid(({}).to(tl.float32))",
     "silu_approx": "(({0}) * _sigmoid_approx({0}))",
 }
 
@@ -397,6 +411,10 @@ class TileContext:
         self.col_mask: str | None = None
         # [BM] predicate for tiles past the m extent (ragged MXFP8 rows).
         self.row_mask: str | None = None
+        # Register layout of full [m, n] loads and stores (None: the compiler's choice).
+        self.layout: str | None = None
+        # Cache modifier of a value's stores (AMD: ".wt" before a flag tells a peer that the tile is in memory).
+        self.cache: dict[str, str] = {}
         # Values read as the combine of their partials: value -> (kernel pointer, partial).
         self.partials: dict[str, tuple[str, Partial]] = {}
         # Partials this context loaded; one load is one pass over every split's workspace slice it covers.
@@ -414,8 +432,10 @@ class TileContext:
             raise NotImplementedError(f"tile operand with axes {axes} beyond the tile")
         if len(axes) == 1:
             return f"{'rows' if axes[0] == self.roles.m else 'cols'} * {stride}0"
-        return " + ".join(
-            f"{'rows[:, None]' if a == self.roles.m else 'cols[None, :]'} * {stride}{i}" for i, a in enumerate(axes))
+        # Past 2**31 elements an offset, and either of its terms, can overflow 32 bits.
+        wide = ".to(tl.int64)" if math.prod(self.prog.axes[a] for a in axes) >= 2**31 else ""
+        return " + ".join(f"{'rows[:, None]' if a == self.roles.m else 'cols[None, :]'}{wide} * {stride}{i}"
+                          for i, a in enumerate(axes))
 
     def load(self, name: str) -> str:
         axes = self.prog.values[name].axes
@@ -429,6 +449,8 @@ class TileContext:
         expr = f"tl.load({name}_ptr + {self._index(axes, f'{name}_s') if axes else '0'}{mask}{', other=0.0' if mask else ''})"
         if len(axes) == 1:
             expr += "[:, None]" if axes[0] == self.roles.m else "[None, :]"
+        elif len(axes) == 2 and self.layout and self.prog.values[name].dtype.itemsize == 2:
+            expr = f"tlx.require_layout({expr}, {self.layout})"
         self.w(f"in_{name} = {expr}")
         self.env[name] = f"in_{name}"
         return self.env[name]
@@ -473,7 +495,11 @@ class TileContext:
         if len(axes) == 1:
             # Tile values are 2-D: a row vector is [BM, 1], a column vector [1, BN].
             ptr = f"({ptr})" + ("[:, None]" if axes[0] == self.roles.m else "[None, :]")
-        self.w(f"tl.store({ptr}, {self.env[name]}{self._mask(axes, tile=True)})")
+        value = self.env[name]
+        if len(axes) == 2 and self.layout and self.prog.values[name].dtype.itemsize == 2:
+            value = f"tlx.require_layout({value}, {self.layout})"
+        cache = f", cache_modifier={self.cache[name]!r}" if name in self.cache else ""
+        self.w(f"tl.store({ptr}, {value}{self._mask(axes, tile=True)}{cache})")
 
 
 def _ptr_params(prog: Program, names: list[str], suffix: str = "") -> tuple[list[str], list[str]]:
@@ -1909,6 +1935,7 @@ def column_kernels(prog: Program, ops: list, stored: list[str], names: tuple[str
     bn = next((b for b in (128, 64, 32, 16) if n_ext % b == 0), 0)
     # Each thread keeps BM * BN / (32 * 8) fp32 running sums; the rows are reduced once, after the walk.
     bm, col_warps = 64, 8
+    any_m = gfx950.is_target()
     pad = -(-m_ext // bm) * bm if ragged else m_ext
     if not bn or pad % (2 * bm) and not ragged:
         return None
@@ -1939,11 +1966,14 @@ def column_kernels(prog: Program, ops: list, stored: list[str], names: tuple[str
     for op in reduces:
         w(f"acc_{op.out} = tl.zeros([BM, BN], tl.float32)")
     hbm: set[str] = set()
-    with w.block(f"for it in range({rows_per_part // bm}):"):
-        w(f"rows = part * {rows_per_part} + it * BM + tl.arange(0, BM)")
+    # gfx950: row counts are arguments, so one compiled kernel serves every number of rows.
+    sizes = {"STEPS": rows_per_part // bm, "M": m_ext} if any_m else {}
+    steps, end = ("STEPS", "M") if any_m else (rows_per_part // bm, m_ext)
+    with w.block(f"for it in range({steps}):"):
+        w(f"rows = {'(part * STEPS + it) * BM' if any_m else f'part * {rows_per_part} + it * BM'} + tl.arange(0, BM)")
         ctx = TileContext(prog, r, w, {}, hbm)
         if ragged:
-            w(f"rmask = rows < {m_ext}")
+            w(f"rmask = rows < {end}")
             ctx.row_mask = "rmask"
         ctx.emit(_map_closure(ops, [op.x for op in reduces] + tile_sinks, set()))
         for v in tile_sinks:
@@ -1957,9 +1987,9 @@ def column_kernels(prog: Program, ops: list, stored: list[str], names: tuple[str
     out_params, out_args = _ptr_params(prog, tile_sinks, "_out")
     ws = {p.workspace: p.spec() for p in part_of.values()}
     producer = Launch(
-        PlainKernel(names[0], [f"{v}_ws" for v in part_of] + in_params + out_params, {"BM": bm, "BN": bn, "ROWS": 1}, w,
-                    num_warps=col_warps),
-        list(ws) + in_args + out_args, (parts, col_blocks), {})
+        PlainKernel(names[0], [f"{v}_ws" for v in part_of] + in_params + out_params + list(sizes),
+                    {"BM": bm, "BN": bn, "ROWS": 1}, w, num_warps=col_warps),
+        list(ws) + in_args + out_args + list(map(str, sizes.values())), (parts, col_blocks), {})
     producer.workspaces = ws
 
     # The combine walks columns as its rows: a column vector is a [BM, 1] tile, as a partial's block is.
@@ -2030,12 +2060,17 @@ def _finish(prog: Program, name: str, operands: list[Operand], hbm: set[str], st
 
 
 def lower(prog: Program, strategy: Strategy, limits: DeviceLimits = BLACKWELL_LIMITS, only: set[str] | None = None,
-          configs: Configs = DEFAULT) -> Lowered:
-    """``only``: lower just the kernels covering these contractions (to validate one unit)."""
+          configs: Configs = DEFAULT, prefix: str = "torchtlx_next_k", partials: dict[str, Partial] | None = None,
+          placements: dict[str, gfx950.Placement] | None = None) -> Lowered:
+    """``only``: lower just the kernels covering these contractions (to validate one unit). ``partials``: inputs that
+    are read as the combine of parts written elsewhere (``comm``: by other ranks); ``placements``: contractions that
+    are lowered as a role."""
     # The hand-wired references import this module; they are loaded only when a strategy asks for one.
     from . import reference, registers
 
     prog = copy.deepcopy(prog)
+    if strategy.block is not None:
+        return Lowered(prog, [row_block(prog, f"{prefix}0", strategy.block)], [], "gfx950")
     contracts = prog.contracts()
     streamed = {k for k, v in strategy.modes.items() if v in (ChainMode.STREAM, ChainMode.SLAB)}
     order = [o.out for o in prog.ops]
@@ -2077,7 +2112,7 @@ def lower(prog: Program, strategy: Strategy, limits: DeviceLimits = BLACKWELL_LI
                              f"{key or 'inputs'}); they offer {list(realizations)}")
     fixed = reduced(prog)
     # Split-K accumulators: value -> its partials; a later row kernel combines them.
-    partials: dict[str, Partial] = {}
+    partials = dict(partials or {})
     # Ops each row kernel runs, by kernel name (a split-K partition's downstream).
     row_ops: dict[str, tuple[str, ...]] = {}
     # Values a contraction reads through TMA must exist in HBM, even when computed from inputs alone.
@@ -2087,8 +2122,8 @@ def lower(prog: Program, strategy: Strategy, limits: DeviceLimits = BLACKWELL_LI
     ridden = {
         v
         for v, k in _riders(prog).items()
-        if k in strategy.configs and k not in chained and (
-            only is None or k in only) and strategy.configs[k].split_k == 1 and not strategy.configs[k].row_epilogue
+        if k in strategy.configs and k not in chained and (only is None or k in only) and strategy.configs[k].split_k ==
+        1 and not strategy.configs[k].row_epilogue and strategy.configs[k].mainloop not in gfx950.EXTERN
     }
 
     reg = registers.on_registers(limits)
@@ -2177,10 +2212,11 @@ def lower(prog: Program, strategy: Strategy, limits: DeviceLimits = BLACKWELL_LI
                     scratch.append(v)
                     prog.input_layouts[v] = prog.values[v].axes
             cfg = strategy.rows.get(key, default_rows)
-            names = (f"torchtlx_next_k{len(launches)}", f"torchtlx_next_k{len(launches)}_combine")
+            names = (f"{prefix}{len(launches)}", f"{prefix}{len(launches)}_combine")
             # Column sums take the partitioned realization; the row options tune the [m, n] walk only.
             cols = None if cfg.mode == "inductor" or _column_roles(prog, group, partials) is None else \
-                column_kernels(prog, group, row_stored, names, configs.row_defaults, ragged=reg)
+                column_kernels(prog, group, row_stored, names, configs.row_defaults,
+                               ragged=reg or gfx950.is_target())
             if cols:
                 launches.extend(cols)
             else:
@@ -2189,9 +2225,10 @@ def lower(prog: Program, strategy: Strategy, limits: DeviceLimits = BLACKWELL_LI
             covered.update(mine)
         return rest
 
+    pdl = strategy.pdl and not gfx950.is_target()  # programmatic dependent launch is NVIDIA-only
     rows_after("")
     for launch in launches:
-        launch.kernel.pdl = strategy.pdl
+        launch.kernel.pdl = pdl
     for c in contracts:
         if c.out in done:
             continue
@@ -2222,7 +2259,7 @@ def lower(prog: Program, strategy: Strategy, limits: DeviceLimits = BLACKWELL_LI
                     stored.append(v)
                     scratch.append(v)
                     prog.input_layouts[v] = prog.values[v].axes
-            first, name = len(launches), f"torchtlx_next_k{len(launches)}"
+            first, name = len(launches), f"{prefix}{len(launches)}"
             cols = col_sums.get(c.out, [])
             if any(p.out in stored for s in cols for p in s.pre):
                 raise NotImplementedError("a value only a column sum computes is read elsewhere")
@@ -2254,11 +2291,14 @@ def lower(prog: Program, strategy: Strategy, limits: DeviceLimits = BLACKWELL_LI
             group_ops = stream_partition(prog, c, nxt).ops
         elif nxt is None:
             single = strategy.configs[c.out]
-            group_ops = region(prog, c.out, single.row_epilogue, single.split_k > 1, riders=True)
+            if single.mainloop in gfx950.EXTERN:
+                group_ops = gfx950.extern_region(prog, c)
+            else:
+                group_ops = region(prog, c.out, single.row_epilogue, single.split_k > 1, riders=True)
         else:
             group_ops = [o for g in group for o in region(prog, g.out)]
         inside = {o.out for o in group_ops} | {g.out for g in group}
-        name = f"torchtlx_next_k{len(launches)}"
+        name = f"{prefix}{len(launches)}"
         split = nxt is None and strategy.configs[c.out].split_k > 1
         if split and c.out in prog.outputs:
             raise NotImplementedError("split-K: the raw accumulator cannot be a public output")
@@ -2296,8 +2336,10 @@ def lower(prog: Program, strategy: Strategy, limits: DeviceLimits = BLACKWELL_LI
                 raise ValueError(f"unknown slab_impl {strategy.slab_impl!r}")
         elif nxt is None:
             cfg = strategy.configs[c.out]
-            gen = single_gemm_tlx_ops if cfg.mainloop.startswith("tlx_ops") else single_gemm
-            launches.append(gen(prog, c, cfg, stored, name))
+            gen = gfx950.single_gemm if gfx950.is_mainloop(cfg.mainloop) else \
+                single_gemm_tlx_ops if cfg.mainloop.startswith("tlx_ops") else single_gemm
+            place = {"place": placements[c.out]} if c.out in (placements or {}) else {}
+            launches.append(gen(prog, c, cfg, stored, name, **place))
         else:
             cfg1, cfg2 = strategy.configs[c.out], strategy.configs[nxt.out]
             if strategy.stream_impl == "reference":
@@ -2312,7 +2354,7 @@ def lower(prog: Program, strategy: Strategy, limits: DeviceLimits = BLACKWELL_LI
         covered.update(inside)
         rows_after(c.out)
         for launch in launches[first:]:
-            launch.kernel.pdl = strategy.pdl
+            launch.kernel.pdl = pdl
             usage = launch.kernel.usage()
             if not usage.fits(limits):
                 raise NotImplementedError(f"{launch.kernel.name} needs {usage}, over the on-chip budget")
@@ -2329,4 +2371,5 @@ def lower(prog: Program, strategy: Strategy, limits: DeviceLimits = BLACKWELL_LI
         launch.partition = dataclasses.replace(p, combine_kernel=consumer.kernel.name,
                                                downstream=row_ops.get(consumer.kernel.name, ()))
         launch.partition.check(launch, consumer)
-    return Lowered(prog, launches, scratch, "sm90" if reg else "sm100")
+    arch = "gfx950" if gfx950.is_target() else "sm90" if reg else "sm100"
+    return Lowered(prog, launches, scratch, arch)
