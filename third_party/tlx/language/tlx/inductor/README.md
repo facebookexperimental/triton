@@ -52,6 +52,17 @@ meet in one add requests `TLX_KV_SUM`: the template writes dK + dV once and
 the lowering returns zeros for dV. The stock template cannot honor that
 contract, so those calls keep only the TLX choice.
 
+### sm90 TorchTLX Next regions
+
+`passes/next_regions.py` (`TORCHINDUCTOR_TLX_NEXT_REGIONS=1`, off by default) replaces post-grad regions that
+match an ATen definition in `REGIONS` with a TorchTLX Next plan. To add a region:
+
+1. Write the definition as the post-grad graph has it, rows flattened, and search it once with
+   `torchtlx_next.api.compile_graph`.
+2. Pin the winning `Strategy` with the shapes and row range it was tuned on. Anything outside stays stock.
+3. Add a fusion bench case, and compare in the full graph: neighbors that Inductor already fuses do not
+   show in an isolated region.
+
 ## Naming Conventions
 
 Names carry the architecture, because in this codebase "which GPU" is the question
