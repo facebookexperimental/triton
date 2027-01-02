@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
 import os
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
 from types import ModuleType
 from typing import Any
 
 import torch
 
+from . import gfx950
 from .lower import Lowered
 from .schedule import ExternalKernel, Writer
 
@@ -66,12 +68,38 @@ def header(arch: str) -> str:
     """The module preamble: the launcher's guard and the roles the arch's kernels call."""
     if arch == "sm100":
         return _HEADER
+    if arch == "gfx950":
+        return gfx950.HEADER
     guard, rest = _HEADER.split("from triton.tlx.ops.kernels.mm._sm100_core import", 1)
     helpers = rest[rest.index("\n\n@triton.jit"):]
     guard = guard.replace("sm_100", "sm_90").replace("cap[0] != 10", "cap != (9, 0)")
     return (f"{guard}from triton.tlx.ops.kernels.mm._sm100_core import _compute_pid\n"
             f"from triton.tlx.ops.kernels.mm._sm90_core import _consume_tile, _run_producer, _split_acc, "
             f"_split_acc2\n{helpers}")
+
+
+_poison = False
+
+
+@contextlib.contextmanager
+def poisoned() -> Iterator[None]:
+    """Plans that run inside start from NaN buffers. ``torch.empty`` reuses freed memory, which after a reference run
+    often holds the right answer, so a kernel that skips elements would pass a check without this."""
+    global _poison
+    _poison = True
+    try:
+        yield
+    finally:
+        _poison = False
+
+
+def fresh(t: torch.Tensor) -> torch.Tensor:
+    """A buffer a plan is about to write."""
+    return t.fill_(float("nan")) if _poison and t.is_floating_point() else t
+
+
+def empty(shape: int | tuple[int, ...], dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    return fresh(torch.empty(shape, dtype=dtype, device=device))
 
 
 def _shape(lowered: Lowered, v: str) -> tuple[int, ...]:
@@ -81,9 +109,61 @@ def _shape(lowered: Lowered, v: str) -> tuple[int, ...]:
     return tuple(prog.axes[a] for a in prog.values[v].axes)
 
 
+def _checked(check: str) -> str:
+    """The value a layout check looks at; empty for a statement that makes a value."""
+    return check[len("_k_contiguous("):].split(",")[0] if check.startswith("_k_contiguous(") else ""
+
+
+def compile_kernels(lowered: Lowered, run: Callable[..., Any], inputs: Sequence[torch.Tensor]) -> None:
+    """Compile and load every gfx950 kernel of a plan, with its operand checks, without launching one."""
+    scope, prog = run.__globals__, lowered.program
+
+    def warm(kernel: Any, grid: tuple[int, ...]) -> Callable[..., None]:
+
+        def compile_one(*args: Any, **options: Any) -> None:
+            compiled = kernel.warmup(*args, grid=grid, **options)
+            if hasattr(compiled, "_init_handles"):
+                compiled._init_handles()
+
+        return compile_one
+
+    def external(outputs: list[str]) -> Callable[..., tuple]:
+
+        def allocate(*args: Any, out_buf: torch.Tensor | None = None) -> tuple:
+            if out_buf is not None:
+                return (out_buf, )
+            return tuple(torch.empty(_shape(lowered, v), dtype=prog.values[v].dtype, device="cuda") for v in outputs)
+
+        return allocate
+
+    class Runtime:
+        """The plan's runtime, whose epochs belong to the plan that ran last."""
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(lowered.runtime, name)
+
+        def epochs(self, exchange: int, programs: int) -> torch.Tensor:
+            return torch.zeros(programs, dtype=torch.int32, device="cuda")
+
+    dry = {"_at": warm, "_rt": Runtime()}
+    dry |= {
+        f"_ext_{x.kernel.name}": external(x.kernel.outputs)
+        for x in lowered.launches
+        if isinstance(x.kernel, ExternalKernel)
+    }
+    real = {name: scope.get(name) for name in dry}
+    scope.update(dry)
+    try:
+        run(*inputs)
+    finally:
+        scope.update(real)
+
+
 def render(lowered: Lowered) -> str:
     prog = lowered.program
-    parts = [header(lowered.arch)]
+    # First: a launcher without its kernels (``load_plan``) keeps only what precedes the first of them.
+    top, rest = header(lowered.arch).split("import torch\n", 1)
+    parts = [f"{top}import torch\nfrom {__name__} import empty as _empty\n{rest}"]
     for launch in lowered.launches:
         parts.append(launch.kernel.render())
         parts.append("")
@@ -92,11 +172,15 @@ def render(lowered: Lowered) -> str:
     with w.block(f"def run({', '.join([*prog.signature, *outs_given])}):"):
         tma_values = {v for launch in lowered.launches for v, _ in launch.descriptors.values()}
         for v, src in prog.views.items():
-            w(f"{v} = {src}")
+            w(f"{v} = {src}" + ("[{}:{}]".format(*prog.row_ranges[v]) if v in prog.row_ranges else ""))
         w(f"device = {prog.inputs[0]}.device if isinstance({prog.inputs[0]}, torch.Tensor) else None")
         for v in prog.inputs:
             w(f"_guard({v}, {v!r}, {prog.input_shapes[v]}, {_TORCH_DTYPE[prog.values[v].dtype]}, {v in tma_values}, "
               "device)")
+        if lowered.arch == "gfx950":
+            # Triton's fast launch path takes plain tensors only; a Parameter costs 10 to 20 us more per launch.
+            for v in prog.inputs:
+                w(f"{v} = {v}.data")
         external = {
             v
             for launch in lowered.launches if isinstance(launch.kernel, ExternalKernel) for v in launch.kernel.outputs
@@ -108,15 +192,33 @@ def render(lowered: Lowered) -> str:
             w(f"{v} = {v}_buf[0]" if split else f"{v} = {v}_buf")
             if split:
                 w(f"{v}_gap = {v}_buf.stride(0) - {split} * {v}_buf.stride(1)")
+        for v, src in lowered.placed.items():
+            w(f"{v} = {src}")
         for v in prog.outputs + lowered.scratch:
-            if v not in external and v not in prog.out_args:
-                w(f"{v} = torch.empty({_shape(lowered, v)}, dtype={_TORCH_DTYPE[prog.values[v].dtype]}, device=device)")
+            if v not in external and v not in prog.out_args and v not in lowered.placed:
+                w(f"{v} = _empty({_shape(lowered, v)}, dtype={_TORCH_DTYPE[prog.values[v].dtype]}, device=device)")
+        # Before the first launch: with exchanges, a rank that raises after it leaves its peers' GPUs waiting.
+        early = [c for launch in lowered.launches for c in launch.checks if _checked(c) in (*prog.inputs, *prog.views)]
+        for check in dict.fromkeys(early):
+            w(check)
         for launch in lowered.launches:
             if isinstance(launch.kernel, ExternalKernel):
-                w(f"({', '.join(launch.kernel.outputs)}, ) = _ext_{launch.kernel.name}({', '.join(launch.args)})")
+                put = [v for v in launch.kernel.outputs if v in lowered.placed]
+                if put and not (launch.kernel.takes_out and len(launch.kernel.outputs) == 1):
+                    raise NotImplementedError(f"{launch.kernel.name} cannot write {put} in place")
+                given = [v for v in launch.kernel.outputs if v in prog.out_args]
+                if launch.kernel.takes_out and len(launch.kernel.outputs) == 1:
+                    put, given = put or given, []
+                args = ", ".join(launch.args + [f"out_buf={v}" for v in put])
+                w(f"({', '.join(launch.kernel.outputs)}, ) = _ext_{launch.kernel.name}({args})")
+                for v in given:
+                    w(f"{v} = {v}_buf.copy_({v})")
                 continue
+            for check in launch.checks:
+                if check not in early:
+                    w(check)
             for ws, (numel, dtype, zeroed) in launch.workspaces.items():
-                w(f"{ws} = torch.{'zeros' if zeroed else 'empty'}({numel}, dtype={dtype}, device=device)")
+                w(f"{ws} = {'torch.zeros' if zeroed else '_empty'}({numel}, dtype={dtype}, device=device)")
             for desc, (value, blocks) in launch.descriptors.items():
                 if value in prog.tensor_dims and sorted(prog.tensor_dims[value]) != list(prog.tensor_dims[value]):
                     raise NotImplementedError(f"operand {value}: axis order differs from tensor dim order")
@@ -132,7 +234,10 @@ def render(lowered: Lowered) -> str:
                 cluster += f", maxnreg={launch.kernel.maxnreg}"
             if launch.kernel.pdl:
                 cluster += ", launch_pdl=True"
-            w(f"{launch.kernel.name}[{launch.grid}]({args}, num_warps={launch.kernel.num_warps}{cluster})")
+            cluster += "".join(f", {k}={v!r}" for k, v in getattr(launch.kernel, "options", {}).items())
+            at = f"_at({launch.kernel.name}, {launch.grid})" if lowered.arch == "gfx950" else \
+                f"{launch.kernel.name}[{launch.grid}]"
+            w(f"{at}({args}, num_warps={launch.kernel.num_warps}{cluster})")
         outs = prog.outputs
         w(f"return {outs[0]}" if len(outs) == 1 else f"return ({', '.join(outs)}, )")
     parts.append(w.text())
@@ -159,14 +264,22 @@ def load(source: str) -> ModuleType:
 _KERNELS: dict[str, ModuleType] = {}
 
 
-def load_plan(lowered: Lowered, source: str) -> Callable[..., Any]:
+def load_plan(lowered: Lowered, source: str, keep: bool = True) -> Callable[..., Any]:
     """The plan's launcher, with every kernel bound to a module keyed by that kernel's own source.
 
     Candidates of one search differ in a few kernels; a kernel that is the same in two plans is the same
     JIT function object, so Triton compiles it once rather than once per plan. ``source`` stays the full
-    module (what a dump shows); its kernel definitions are replaced by the shared ones before ``run``.
+    module (what a dump shows); its kernel definitions are replaced by the shared ones before ``run``. Without
+    ``keep`` the launcher alone is built, in memory (one per shape of a dynamic region).
     """
-    module = load(source)
+    if keep:
+        module = load(source)
+    else:
+        module = ModuleType("torchtlx_next_launcher")
+        exec(
+            source[:source.index("@triton.jit") if "@triton.jit" in source else source.index("def run(")] +
+            source[source.index("\ndef run("):], module.__dict__)
+    module._rt = lowered.runtime
     for launch in lowered.launches:
         if isinstance(launch.kernel, ExternalKernel):
             setattr(module, f"_ext_{launch.kernel.name}", launch.kernel.build())

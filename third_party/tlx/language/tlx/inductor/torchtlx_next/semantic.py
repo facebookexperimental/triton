@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import dataclasses
 import operator
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
 import torch
@@ -92,7 +92,30 @@ class Reduce:
         return (self.x, )
 
 
-Op = Contract | Map | Reduce
+@dataclasses.dataclass(frozen=True)
+class Exchange:
+    """A collective over the ``parts`` ranks of ``group``: every rank runs the same Program on its own values, and an
+    exchange is the only op whose result depends on other ranks'. ``x`` and ``out`` are [rows, ...] values:
+
+    * ``all_reduce``: the elementwise sum over the ranks;
+    * ``reduce_scatter``: rank ``r`` gets rows ``[r * m, (r + 1) * m)`` of that sum;
+    * ``all_gather``: the ranks' rows, concatenated in rank order.
+
+    A sum is accumulated in fp32 and rounded once to the value's dtype; like a contraction's, its order is
+    unspecified, so a sum over ranks is a reduction whose terms live in other GPUs' memory."""
+
+    out: str
+    kind: str
+    x: str
+    parts: int
+    group: str
+
+    @property
+    def inputs(self) -> tuple[str, ...]:
+        return (self.x, )
+
+
+Op = Contract | Map | Reduce | Exchange
 
 
 @dataclasses.dataclass
@@ -117,9 +140,15 @@ class Program:
     input_shapes: dict[str, tuple[int, ...]] = dataclasses.field(default_factory=dict)
     # Input views: a leaf value (listed in ``inputs``) that reads another input's storage under its own axes.
     views: dict[str, str] = dataclasses.field(default_factory=dict)
+    # Views of a range of the source's rows (its leading dim): view -> (first row, end row). A rank's shard of an input
+    # that every rank holds, so these Programs differ from rank to rank.
+    row_ranges: dict[str, tuple[int, int]] = dataclasses.field(default_factory=dict)
     # Maps every tile that uses them recomputes although they depend on a reduction: their leaves are inputs and
     # row vectors (``rewrite.rematerialize``). Empty: such values are read from HBM.
     remat: set[str] = dataclasses.field(default_factory=set)
+    # Maps of inputs that one kernel computes and every other reads from HBM, because reading the input again is
+    # expensive (a sum over ranks: ``comm``).
+    pinned: set[str] = dataclasses.field(default_factory=set)
 
     @property
     def signature(self) -> list[str]:
@@ -137,6 +166,9 @@ class Program:
 
     def contracts(self) -> list[Contract]:
         return [op for op in self.ops if isinstance(op, Contract)]
+
+    def exchanges(self) -> list[Exchange]:
+        return [op for op in self.ops if isinstance(op, Exchange)]
 
     def fresh(self, stem: str) -> str:
         i = 0
@@ -160,6 +192,7 @@ class Program:
         for name in self.inputs:
             v = self.values[name]
             src = f" = view of {self.views[name]}" if name in self.views else ""
+            src += "[{}:{}]".format(*self.row_ranges[name]) if name in self.row_ranges else ""
             lines.append(f"in  {name}[{','.join(v.axes)}] {v.dtype}{src}")
         for op in self.ops:
             v = self.values[op.out]
@@ -169,10 +202,106 @@ class Program:
                 lines.append(head + f"contract({op.lhs}, {op.rhs}; sum {','.join(op.reduce_axes)}){more}")
             elif isinstance(op, Map):
                 lines.append(head + f"{op.fn}({', '.join(map(str, op.args))})")
+            elif isinstance(op, Exchange):
+                lines.append(head + f"{op.kind}({op.x}; {op.parts} ranks)")
             else:
                 lines.append(head + f"{op.fn}({op.x}; {','.join(op.axes)})")
         lines.append("out " + ", ".join(self.outputs))
         return "\n".join(lines)
+
+
+def sizes_at(prog: Program, shapes: Sequence[Sequence[int]]) -> dict[str, int]:
+    """The axis sizes that give the Program's inputs ``shapes``."""
+    sizes: dict[str, int] = {}
+    for name, shape in zip(prog.signature, shapes, strict=True):
+        traced = prog.input_shapes[name]
+        if len(shape) != len(traced) or any((a == 1) != (b == 1) or b == 0 for a, b in zip(traced, shape)):
+            raise NotImplementedError(f"{name}: {tuple(shape)} broadcasts differently from {tuple(traced)}")
+        for axis, dim in zip(prog.values[name].axes, prog.tensor_dims[name]):
+            if sizes.setdefault(axis, int(shape[dim])) != shape[dim]:
+                raise NotImplementedError(f"{name}: dim {dim} is {shape[dim]}, another operand has {sizes[axis]}")
+    return sizes
+
+
+def resize(prog: Program, sizes: dict[str, int]) -> Program:
+    """The same computation over other axis sizes."""
+    if prog.exchanges() or prog.row_ranges or prog.row_splits:
+        raise NotImplementedError("sizes are fixed where ranks or buffers split them")
+
+    def at(shapes: dict[str, tuple[int, ...]]) -> dict[str, tuple[int, ...]]:
+        out = {}
+        for name, shape in shapes.items():
+            new = list(shape)
+            for axis, dim in zip(prog.values[name].axes, prog.tensor_dims[name]):
+                new[dim] = sizes.get(axis, shape[dim])
+            out[name] = tuple(new)
+        return out
+
+    return dataclasses.replace(prog, axes={a: sizes.get(a, n)
+                                           for a, n in prog.axes.items()}, input_shapes=at(prog.input_shapes),
+                               output_shapes=at(prog.output_shapes))
+
+
+def rename(prog: Program, values: dict[str, str], axes: dict[str, str]) -> Program:
+    """The same Program under other value and axis names; names not listed stay."""
+
+    def v(name: Any) -> Any:
+        return values.get(name, name) if isinstance(name, str) else name
+
+    def ax(names: Iterable[str]) -> tuple[str, ...]:
+        return tuple(axes.get(a, a) for a in names)
+
+    ops: list[Op] = []
+    for op in prog.ops:
+        if isinstance(op, Contract):
+            scales = tuple(v(s) for s in op.scales) if op.scales else op.scales
+            terms = tuple((v(a), v(b), axes.get(k, k)) for a, b, k in op.terms)
+            ops.append(
+                dataclasses.replace(op, out=v(op.out), lhs=v(op.lhs), rhs=v(op.rhs), reduce_axes=ax(op.reduce_axes),
+                                    scales=scales, terms=terms))
+        elif isinstance(op, Map):
+            ops.append(dataclasses.replace(op, out=v(op.out), args=tuple(v(a) for a in op.args)))
+        elif isinstance(op, Reduce):
+            ops.append(dataclasses.replace(op, out=v(op.out), x=v(op.x), axes=ax(op.axes)))
+        else:
+            ops.append(dataclasses.replace(op, out=v(op.out), x=v(op.x)))
+    return dataclasses.replace(prog, axes={axes.get(a, a): s
+                                           for a, s in prog.axes.items()},
+                               values={v(n): Value(v(n), ax(x.axes), x.dtype)
+                                       for n, x in prog.values.items()
+                                       }, inputs=[v(n) for n in prog.inputs], outputs=[v(n) for n in prog.outputs],
+                               ops=ops, input_layouts={v(n): ax(x)
+                                                       for n, x in prog.input_layouts.items()},
+                               tensor_dims={v(n): x
+                                            for n, x in prog.tensor_dims.items()},
+                               output_shapes={v(n): x
+                                              for n, x in prog.output_shapes.items()
+                                              }, input_shapes={v(n): x
+                                                               for n, x in prog.input_shapes.items()
+                                                               }, views={v(n): v(x)
+                                                                         for n, x in prog.views.items()},
+                               row_ranges={v(n): x
+                                           for n, x in prog.row_ranges.items()
+                                           }, row_splits={v(n): x
+                                                          for n, x in prog.row_splits.items()
+                                                          }, out_args=tuple(v(n) for n in prog.out_args),
+                               remat={v(n)
+                                      for n in prog.remat}, pinned={v(n)
+                                                                    for n in prog.pinned})
+
+
+def canonical_names(prog: Program) -> tuple[dict[str, str], dict[str, str]]:
+    """Names by position, for values and axes: Programs that compute the same thing on other tensors become equal."""
+    values = {n: f"i{i}" for i, n in enumerate(prog.inputs)}
+    values.update({op.out: f"t{i}" for i, op in enumerate(prog.ops)})
+    axes: dict[str, str] = {}
+    for n in values:
+        for a in prog.values[n].axes:
+            axes.setdefault(a, f"x{len(axes)}")
+    for op in prog.contracts():
+        for a in op.reduce_axes:
+            axes.setdefault(a, f"x{len(axes)}")
+    return values, axes
 
 
 class _AxisSet:
@@ -409,8 +538,10 @@ def _handle(b: _Builder, node: torch.fx.Node, env: dict[torch.fx.Node, Any]) -> 
     out_dtype = meta.dtype if isinstance(meta, torch.Tensor) else None
     name = b.fresh()
 
-    if t in _IDENTITY:
+    if t in _IDENTITY or str(t) == "_c10d_functional.wait_tensor.default":
         return args[0]
+    if getattr(t, "namespace", "") == "_c10d_functional":
+        return _exchange(b, name, str(t).split(".")[1], args, out_dtype)
     if t == torch.ops.prims.convert_element_type.default:
         return b.emit("map", name, list(b.dims[args[0]]), args[1], fn="cast", args=[args[0]])
     if t == aten._to_copy.default:
@@ -523,6 +654,34 @@ def _handle(b: _Builder, node: torch.fx.Node, env: dict[torch.fx.Node, Any]) -> 
         # In-place on a fresh value (decomposed RMSNorm's ``mean + eps``): functional, the result rebinds it.
         return b.emit("map", name, list(b.dims[args[0]]), b.dtypes[args[0]], fn="add", args=list(args[:2]))
     raise NotImplementedError(f"unsupported ATen op {t}")
+
+
+def _exchange(b: _Builder, name: str, op: str, args: list[Any], dtype: torch.dtype) -> str:
+    """``torch.distributed``'s functional collectives (what Dynamo leaves in a graph)."""
+    x, rest = args[0], args[1:]
+    d = list(b.dims[x])
+    if len(d) != 2 or None in d:
+        raise NotImplementedError(f"{op}: [rows, columns] values only")
+    if op in ("all_reduce", "reduce_scatter_tensor") and rest[0].lower() != "sum":
+        raise NotImplementedError(f"{op}: only sums over the ranks are modeled, got {rest[0]!r}")
+    rows = b.ax.size[d[0]]
+    if op == "all_reduce":
+        from torch.distributed.distributed_c10d import _resolve_process_group
+
+        group = rest[1]
+        return b.emit("exchange", name, d, dtype, collective=op, x=x, parts=_resolve_process_group(group).size(),
+                      group=group)
+    if op == "reduce_scatter_tensor":
+        _, parts, group = rest
+        if rows % parts:
+            raise NotImplementedError(f"{op}: {rows} rows over {parts} ranks")
+        return b.emit("exchange", name, [b.ax.new(rows // parts), d[1]], dtype, collective="reduce_scatter", x=x,
+                      parts=parts, group=group)
+    if op == "all_gather_into_tensor":
+        parts, group = rest
+        return b.emit("exchange", name, [b.ax.new(rows * parts), d[1]], dtype, collective="all_gather", x=x,
+                      parts=parts, group=group)
+    raise NotImplementedError(f"unsupported collective {op}")
 
 
 def _reduce(b: _Builder, name: str, fn: str, x: str, dims: Sequence[int], keepdim: bool, dtype: torch.dtype) -> str:
@@ -695,6 +854,8 @@ def _finalize(b: _Builder) -> Program:
         elif kind == "map":
             dtype = values[kw["out"]].dtype if kw["fn"] == "cast" else None
             ops.append(Map(kw["out"], kw["fn"], tuple(resolve(a) for a in kw["args"]), dtype))
+        elif kind == "exchange":
+            ops.append(Exchange(kw["out"], kw["collective"], resolve(kw["x"]), kw["parts"], kw["group"]))
         else:
             ops.append(Reduce(kw["out"], kw["fn"], resolve(kw["x"]), tuple(axname(a) for a in kw["axes"])))
     outputs = [resolve(o) for o in b.outputs]
@@ -770,7 +931,10 @@ _EVAL_UNARY = {
     "rsqrt": torch.rsqrt, "sqrt": torch.sqrt, "sigmoid": torch.sigmoid, "relu": torch.relu, "neg": torch.neg, "exp":
     torch.exp, "erf": torch.erf, "tanh": torch.tanh, "silu": torch.nn.functional.silu,
     # Approximate realizations evaluate as the exact function they bound.
-    "sigmoid_approx": torch.sigmoid, "silu_approx": torch.nn.functional.silu
+    "sigmoid_approx": torch.sigmoid, "silu_approx": torch.nn.functional.silu, "gelu_fast":
+    lambda x: torch.nn.functional.gelu(x.float()), "gelu_grad_fast":
+    lambda x: torch.special.ndtr(x.float()) + x.float() * torch.exp(-0.5 * x.float()**2) * 0.3989422804014327,
+    "silu_fast": lambda x: torch.nn.functional.silu(x.float()), "sigmoid_fast": lambda x: torch.sigmoid(x.float())
 }
 _EVAL_BINARY = {
     "add": torch.add, "sub": torch.sub, "mul": torch.mul, "div": torch.div, "max":
@@ -781,13 +945,13 @@ _EVAL_BINARY = {
 def to_axes(prog: Program, name: str, t: torch.Tensor) -> torch.Tensor:
     """A leaf tensor (ATen shape) as its value's axes, in value-axis order."""
     dims = prog.tensor_dims[name]
-    return t.squeeze().permute(*[sorted(dims).index(d) for d in dims]) if t.dim() else t
+    return t.squeeze().permute([sorted(dims).index(d) for d in dims])
 
 
 def from_axes(prog: Program, name: str, t: torch.Tensor) -> torch.Tensor:
     """An output value (value-axis order) in its ATen shape."""
     dims = prog.tensor_dims[name]
-    return t.permute(*[dims.index(d) for d in sorted(dims)]).reshape(prog.output_shapes[name])
+    return t.permute([dims.index(d) for d in sorted(dims)]).reshape(prog.output_shapes[name])
 
 
 def mx_unblock_scales(scale: torch.Tensor, rows: int, k: int) -> torch.Tensor:
@@ -819,7 +983,7 @@ def run_ops(prog: Program, ops: Sequence[Op], env: dict[str, torch.Tensor]) -> N
 
     def bcast(v: str, axes: tuple[str, ...]) -> torch.Tensor:
         own = prog.values[v].axes
-        t = env[v].permute(*[own.index(a) for a in axes if a in own])
+        t = env[v].permute([own.index(a) for a in axes if a in own])
         shape = [prog.axes[a] if a in own else 1 for a in axes]
         return t.reshape(shape)
 
@@ -847,7 +1011,16 @@ def run_ops(prog: Program, ops: Sequence[Op], env: dict[str, torch.Tensor]) -> N
                 r = _EVAL_BINARY[op.fn](*args)
             else:
                 r = _EVAL_UNARY[op.fn](args[0])
-            env[op.out] = r.expand([prog.axes[a] for a in out_axes]).contiguous()
+            env[op.out] = r.expand([prog.axes[a] for a in out_axes]).to(prog.values[op.out].dtype).contiguous()
+        elif isinstance(op, Exchange):
+            c10d, x = torch.ops._c10d_functional, env[op.x].contiguous()
+            if op.kind == "all_reduce":
+                r = c10d.all_reduce(x.float(), "sum", op.group)
+            elif op.kind == "reduce_scatter":
+                r = c10d.reduce_scatter_tensor(x.float(), "sum", op.parts, op.group)
+            else:
+                r = c10d.all_gather_into_tensor(x, op.parts, op.group)
+            env[op.out] = c10d.wait_tensor(r).to(prog.values[op.out].dtype)
         else:
             x = env[op.x]
             xa = prog.values[op.x].axes
@@ -856,13 +1029,21 @@ def run_ops(prog: Program, ops: Sequence[Op], env: dict[str, torch.Tensor]) -> N
             env[op.out] = r.to(prog.values[op.out].dtype)
 
 
+def leaf_values(prog: Program, inputs: Sequence[torch.Tensor]) -> dict[str, torch.Tensor]:
+    """The Program's inputs and views as tensors in value-axis order."""
+    given, env = dict(zip(prog.signature, inputs)), {}
+    for name in prog.inputs:
+        t = given[prog.views.get(name, name)]
+        env[name] = to_axes(prog, name, t[slice(*prog.row_ranges[name])] if name in prog.row_ranges else t)
+    return env
+
+
 def evaluate(prog: Program, inputs: Sequence[torch.Tensor]) -> list[torch.Tensor]:
     """Reference interpreter: run the Program with torch ops, contractions accumulated in fp32.
 
     Tensors are kept in value-axis order; outputs are returned in their ATen shapes. This is the
     semantic oracle for CPU tests of tracing and rewrites, independent of any lowering.
     """
-    given = dict(zip(prog.signature, inputs))
-    env = {name: to_axes(prog, name, given[prog.views.get(name, name)]) for name in prog.inputs}
+    env = leaf_values(prog, inputs)
     run_ops(prog, prog.ops, env)
     return [from_axes(prog, o, env[o]) for o in prog.outputs]
