@@ -89,6 +89,8 @@ class DecompositionPolicy:
     row_epilogue: bool
     # ... or where the row's n tiles span a cluster of up to this many CTAs (DSMEM exchange; 1: off).
     row_cluster_max_ctas: int = 1
+    # Register accumulators: up to this many contractions that share an operand run in one kernel (1: off).
+    max_group: int = 1
 
     def __post_init__(self) -> None:
         _positive(self, "split_k_max_items_per_sm", "h_splits")
@@ -153,7 +155,7 @@ class MainloopChoice:
         _require(self.num_ctas in (1, 2), f"MainloopChoice.num_ctas must be 1 or 2, got {self.num_ctas}")
 
 
-EPILOGUE_STORES = ("ring", "desc")
+EPILOGUE_STORES = ("ring", "desc", "ptr")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -181,6 +183,8 @@ class SchedulingPolicy:
     row_realizations: tuple[str, ...]
     # Epilogue warps of block-scaled (MXFP8) GEMMs, whose epilogues are often the bound of memory-bound shapes.
     scaled_epilogue_warps: tuple[int, ...] = (4, 8)
+    # Register accumulators: programs of one persistent kernel per SM (more warps for the epilogue's arithmetic).
+    programs_per_sm: tuple[int, ...] = (1, )
 
     def __post_init__(self) -> None:
         _positive(self, "group_m", "row_warps_resident", "row_warps_chunked")
@@ -234,6 +238,8 @@ class CostModel:
     l2_bytes_per_clk: float
     hbm_bytes_per_s: float
     launch_s: float
+    # Instructions per clock one warp issues in a dependent arithmetic chain.
+    warp_ipc: float = 0.25
 
     def __post_init__(self) -> None:
         for f in dataclasses.fields(self):

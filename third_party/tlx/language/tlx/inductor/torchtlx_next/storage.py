@@ -17,6 +17,8 @@ _TL_DTYPE = {
 class Space(enum.Enum):
     SMEM = "smem"
     TMEM = "tmem"
+    # A register accumulator (targets without TMEM): one role holds it, so nothing is allocated or shared.
+    REG = "reg"
 
 
 @dataclasses.dataclass(frozen=True)

@@ -30,7 +30,7 @@ from .rewrite import Numerics, canonicalize
 from .schedule import ExternalKernel
 from .semantic import Program, evaluate, from_graph, trace
 from .storage import Space
-from .strategy import assemble, candidates, check_configs, coordinate_search, mode_assignments, units, variants
+from .strategy import assemble, candidates, check_configs, coordinate_search, prepare, shapes, units, variants
 from .tiling import ChainMode, axis_roles, chain_edges
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -148,7 +148,7 @@ class ExecutionPlan:
             for b in k.buffers:
                 where = f"alias of {b.alias}" if b.alias else f"{b.space.value} x{b.depth}"
                 lines.append(f"  buffer {b.name}: {b.shape} {b.dtype}, {where}" +
-                             (", accumulator" if b.space is Space.TMEM else ""))
+                             (", accumulator" if b.space in (Space.TMEM, Space.REG) else ""))
             lines.append(f"  usage: {k.usage()}")
         for v in self.lowered.scratch:
             lines.append(f"hbm intermediate: {v}")
@@ -194,10 +194,11 @@ def legality(graph: Program | torch.fx.GraphModule, input_names: Sequence[str] |
     for e in chain_edges(prog):
         lines.append(f"edge {e.producer} -> {e.consumer}: bound {e.bound}, reductions {list(e.reductions)}")
     for label, p, numerics in variants(prog, allow_sampled=True, configs=configs):
+        p = prepare(p, device_limits())
         lines.append(f"variant {label} ({numerics.value})")
-        for mode_map in mode_assignments(p):
+        for mode_map, groups in shapes(p, device_limits(), configs):
             modes = {f"{a}->{b}": m.value for (a, b), m in mode_map.items()} or "all materialize"
-            for u in units(p, mode_map, device_limits(), configs=configs):
+            for u in units(p, mode_map, device_limits(), configs, groups):
                 reasons: dict[str, int] = {}
                 ok = 0
                 for o in u.options:
@@ -205,7 +206,7 @@ def legality(graph: Program | torch.fx.GraphModule, input_names: Sequence[str] |
                         ok += 1  # a row kernel option lowers with its contraction's kernel
                         continue
                     try:
-                        lower(p, assemble(mode_map, [o], configs), device_limits(), only=set(o.configs),
+                        lower(p, assemble(mode_map, [o], configs, groups), device_limits(), only=set(o.configs),
                               configs=configs)
                         ok += 1
                     except NotImplementedError as e:
@@ -383,10 +384,11 @@ def compile_graph(gm: torch.fx.GraphModule, example_inputs: Sequence[torch.Tenso
     stats.add("frontend", time.perf_counter() - t0)
     if strategy is not None:
         # No runtime numerical check on this path: the caller owns the strategy's validity.
-        plan = build(prog, strategy, configs=configs)
+        plan = build(prepare(prog, device_limits()), strategy, configs=configs)
         plan.graph = gm.code
         return plan
-    options = [(label, p, n) for label, p, n in variants(prog, allow_sampled_rewrites, configs)]
+    options = [(label, prepare(p, device_limits()), n)
+               for label, p, n in variants(prog, allow_sampled_rewrites, configs)]
     if not autotune:
         for label, p, n in options:
             if n.needs_accuracy_check:

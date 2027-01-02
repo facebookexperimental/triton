@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 
+from ...hw.target import current_target
 from .configs import (CompositionRecipe, Configs, CostModel, DecompositionPolicy, Mainloop, MainloopChoice, Residency,
                       RewriteRule, RoleResources, RowDefaults, SchedulingPolicy, SearchPolicy, StoragePolicy,
                       TilingPolicy)
@@ -145,7 +146,26 @@ DEFAULT = Configs(
                              combine_block_n=128),
 )
 
+# sm_90: wgmma accumulates in registers, so STREAM and SLAB (TMEM recipes) are absent, and one kernel may cover
+# several contractions. ``cost`` is first-order for an H100: HBM is what its kernels sustain, not the peak.
+SM90 = dataclasses.replace(
+    DEFAULT,
+    name="sm90",
+    tiling=dataclasses.replace(DEFAULT.tiling, block_m=(128, 64), block_n=(256, 128, 64), block_k=(64, 128),
+                               epilogue_slice_widths=(64, 32, 128)),
+    decomposition=dataclasses.replace(DEFAULT.decomposition, split_k=(2, 4, 8, 16, 22, 33, 44, 66),
+                                      row_cluster_max_ctas=1, max_group=4),
+    storage=dataclasses.replace(DEFAULT.storage, max_stages=6),
+    scheduling=dataclasses.replace(DEFAULT.scheduling,
+                                   mainloops=(MainloopChoice(Mainloop.TLX_OPS), MainloopChoice(Mainloop.OWN)),
+                                   group_m=(1, 8), epilogue_store=("ring", "ptr"), programs_per_sm=(1, 2, 3, 4)),
+    cost=CostModel(clock_hz=1.83e9, mma_flops_per_clk=4096.0, smem_bytes_per_clk=128.0, l2_bytes_per_clk=40.0,
+                   hbm_bytes_per_s=2.3e12, launch_s=3e-6),
+    rewrites=(RewriteRule("sum_contractions"), *DEFAULT.rewrites),
+    recipes=(),
+)
+
 
 def default_configs() -> Configs:
-    """The built-in Configs; they reproduce the compiler's behavior before Configs existed."""
-    return DEFAULT
+    """The built-in Configs of the visible target; ``DEFAULT`` (sm_100) without one."""
+    return SM90 if current_target().is_hopper else DEFAULT
