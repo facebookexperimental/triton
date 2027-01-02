@@ -17,7 +17,6 @@ from pathlib import Path
 
 import pytest
 import triton
-from triton._C.libtriton import llvm
 from triton.backends.amd import compiler as amd_compiler
 from triton.backends.compiler import GPUTarget
 from triton.experimental import gluon
@@ -167,14 +166,14 @@ def test_gfx950_matrix_intrinsic_packed_f32_option(intrinsic):
 
 
 def test_vector_combine_policy_reaches_llvm(monkeypatch):
-    optimize_module = llvm.optimize_module
+    optimize_amdgpu = amd_compiler.optimize_amdgpu
     observed = []
 
-    def record_optimize_module(*args, **kwargs):
+    def record_optimize_amdgpu(*args, **kwargs):
         observed.append(kwargs["disable_vector_combine"])
-        return optimize_module(*args, **kwargs)
+        return optimize_amdgpu(*args, **kwargs)
 
-    monkeypatch.setattr(llvm, "optimize_module", record_optimize_module)
+    monkeypatch.setattr(amd_compiler, "optimize_amdgpu", record_optimize_amdgpu)
     monkeypatch.setattr(triton.knobs.compilation, "always_compile", True)
     triton.compile(TTIR_PATH, target=GFX950_TARGET)
     triton.compile(TTIR_PATH, target=GFX950_TARGET, options={"disable_vector_combine": True})
