@@ -7,16 +7,24 @@ find_package(LLVM REQUIRED CONFIG)
 set(TRITON_AMD_LLVM_REVISION "unknown" CACHE STRING
     "Independently pinned AMD LLVM revision and build number")
 
-# Compile the option guard against this backend's LLVM so its registry remains
-# independent of the copy linked into Triton's core library. LLVMOptions.cpp is
-# listed in llvm-build.yml's path filter so editing it still retriggers the
-# artifact build.
+# This library runs every LLVM step of an AMD compilation after the MLIR
+# translation (data layout, device-library linking, O3, code generation,
+# assembly and the HSACO link), so the Triton sources those steps use are
+# compiled here against this backend's LLVM, independently of the copies in
+# Triton's core library. Each of them is listed in llvm-build.yml's path filter
+# so editing it still retriggers the artifact build.
 set(TRITON_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../..")
 add_library(triton_amd_codegen SHARED amdgpu_codegen.cc DAGBuilder.cpp
-            "${TRITON_SOURCE_DIR}/lib/Tools/LLVMOptions.cpp")
+            "${TRITON_SOURCE_DIR}/lib/Tools/LLVMOptions.cpp"
+            "${TRITON_SOURCE_DIR}/lib/Target/LLVMIR/LLVMIRBreakPhiStruct.cpp"
+            "${TRITON_SOURCE_DIR}/third_party/amd/lib/Target/MFMASchedule/MFMASchedule.cpp"
+            "${TRITON_SOURCE_DIR}/third_party/amd/lib/TritonAMDGPUToLLVM/AnchorLDSBases.cpp")
 target_compile_features(triton_amd_codegen PRIVATE cxx_std_20)
 target_include_directories(triton_amd_codegen PRIVATE
-                           "${TRITON_SOURCE_DIR}/include")
+                           "${TRITON_SOURCE_DIR}/include"
+                           "${TRITON_SOURCE_DIR}/lib/Target/LLVMIR"
+                           "${TRITON_SOURCE_DIR}/third_party/amd/lib/Target/MFMASchedule"
+                           "${TRITON_SOURCE_DIR}/third_party/amd/lib/TritonAMDGPUToLLVM")
 target_include_directories(triton_amd_codegen SYSTEM PRIVATE
                            ${LLVM_INCLUDE_DIRS})
 target_compile_definitions(triton_amd_codegen PRIVATE
@@ -51,10 +59,26 @@ endif()
 
 llvm_map_components_to_libnames(TRITON_AMD_LLVM_LIBRARIES
     AMDGPUCodeGen AMDGPUDesc AMDGPUInfo AMDGPUAsmParser AMDGPUUtils
-    IRReader IPO ScalarOpts TransformUtils Analysis CodeGen MIRParser Target
-    Support)
+    IRReader BitReader Linker Passes InstCombine Instrumentation IPO ScalarOpts
+    TransformUtils Analysis CodeGen MIRParser Target Support)
 target_link_libraries(triton_amd_codegen PRIVATE
                       ${TRITON_AMD_LLVM_LIBRARIES})
+
+# The HSACO link uses lld from the same LLVM. An SDK built without lld (an AMD
+# codegen bundle older than the one that added it) still produces a working
+# library: triton_amdgpu_link then reports that it has no linker and the
+# compiler falls back to the lld linked into Triton's core library.
+find_package(LLD CONFIG QUIET HINTS "${LLVM_DIR}/../lld")
+if(LLD_FOUND AND TARGET lldELF AND TARGET lldCommon)
+  target_compile_definitions(triton_amd_codegen PRIVATE TRITON_AMD_HAS_LLD=1)
+  target_include_directories(triton_amd_codegen SYSTEM PRIVATE
+                             ${LLD_INCLUDE_DIRS})
+  target_link_libraries(triton_amd_codegen PRIVATE lldELF lldCommon)
+  list(APPEND TRITON_AMD_LLVM_LIBRARIES lldELF lldCommon)
+else()
+  message(STATUS "lld not found in the AMD LLVM SDK; building without the "
+                 "HSACO linker")
+endif()
 
 foreach(llvm_library IN LISTS TRITON_AMD_LLVM_LIBRARIES)
   get_target_property(llvm_library_type ${llvm_library} TYPE)
@@ -71,13 +95,14 @@ set_target_properties(triton_amd_codegen PROPERTIES
 if(APPLE)
   set(TRITON_AMD_EXPORTS "${CMAKE_CURRENT_BINARY_DIR}/amd-codegen.exports")
   file(GENERATE OUTPUT "${TRITON_AMD_EXPORTS}" CONTENT
-      "_triton_amdgpu_assemble\n_triton_amdgpu_compile\n_triton_amdgpu_free\n_triton_amdgpu_revision\n_triton_amdgpu_translate_mir_to_asm\n_triton_amdgpu_translate_to_mir\n")
+      "_triton_amdgpu_assemble\n_triton_amdgpu_compile\n_triton_amdgpu_free\n_triton_amdgpu_link\n_triton_amdgpu_optimize_module\n_triton_amdgpu_revision\n_triton_amdgpu_translate_mir_to_asm\n_triton_amdgpu_translate_to_mir\n")
   target_link_options(triton_amd_codegen PRIVATE
       "LINKER:-exported_symbols_list,${TRITON_AMD_EXPORTS}")
 elseif(UNIX)
-  set(TRITON_AMD_EXPORTS "${CMAKE_CURRENT_BINARY_DIR}/amd-codegen.exports")
-  file(GENERATE OUTPUT "${TRITON_AMD_EXPORTS}" CONTENT
-      "{\n  global:\n    triton_amdgpu_assemble;\n    triton_amdgpu_compile;\n    triton_amdgpu_free;\n    triton_amdgpu_revision;\n    triton_amdgpu_translate_mir_to_asm;\n    triton_amdgpu_translate_to_mir;\n  local:\n    *;\n};\n")
+  # Shared with the Buck build (BUCK.template). Hiding every other symbol also
+  # keeps the inline LLVM functions this library instantiates from being
+  # interposed by another LLVM already loaded in the process.
+  set(TRITON_AMD_EXPORTS "${CMAKE_CURRENT_SOURCE_DIR}/libtriton_amd_codegen.map")
   target_link_options(triton_amd_codegen PRIVATE
       "LINKER:--version-script,${TRITON_AMD_EXPORTS}"
       "LINKER:--exclude-libs,ALL"
