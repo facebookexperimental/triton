@@ -89,6 +89,14 @@ def _put_rows(mb, region: tl.constexpr, out, at):
 
 
 @triton.jit
+def qkvg_stage(mb, task, w, a, a_stride):
+    """Qkvg task ``task`` (half ``task % 2`` of K of rows ``16 (task // 2) ..``) on a CTA that runs an earlier task:
+    :func:`qkvg_stage_entry`'s work after the CTA loaded the peers' bases and the launch tag."""
+    out, at = _block_stage(mb, task, w, a, a_stride, 0, GATE_ROW, "qkvg")
+    _put_rows(mb, "qkvg", out, at)
+
+
+@triton.jit
 def qkvg_stage_entry(scratch, step, layer, bases, w, a, a_stride, PLAN: tl.constexpr, RANK: tl.constexpr,
                      WORLD: tl.constexpr, task, GATE: tl.constexpr = False, gate_active=False):
     """Qkvg task ``task`` (half ``task % 2`` of K of rows ``16 (task // 2) ..``) as a CTA's first task: its x and

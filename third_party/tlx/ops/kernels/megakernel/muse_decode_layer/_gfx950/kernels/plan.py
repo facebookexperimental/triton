@@ -117,6 +117,9 @@ class Plan:
             widest plan it builds): adding one moves no other region, so the
             plans that do not use it keep their layout (and their code).
         tail_at: Pair offset of the first tail region (aligned).
+        chain: Consecutive rows that are one request's consecutive tokens: 1
+            for decode, ``k + 1`` for the verify step of ``k`` draft tokens.
+            Row ``r`` is token ``r % chain`` of request ``r // chain``.
     """
 
     grid: int
@@ -129,6 +132,7 @@ class Plan:
     fixed: tuple[str, ...] = ()
     tail: tuple[str, ...] = ()
     tail_at: int = 0
+    chain: int = 1
     # __post_init__ derives these fields: the pairs of the fixed regions, the
     # pairs of one row of every other region, and the pair offset of each
     # region (in row 0).
@@ -166,6 +170,8 @@ class Plan:
             raise ValueError("a plan serves one row at least")
         if self.world < 1:
             raise ValueError("a plan runs on one rank at least")
+        if self.chain < 1 or self.rows % self.chain:
+            raise ValueError(f"{self.rows} rows are not requests of {self.chain} tokens")
         unknown = [r for r in self.peers + self.fixed + self.tail if r not in self._offsets]
         if unknown:
             raise ValueError(f"unknown peer or fixed regions {unknown}")
@@ -217,6 +223,7 @@ class Plan:
             fixed=self.fixed,
             tail=self.tail,
             tail_at=self.tail_at,
+            chain=self.chain,
         )
 
     def stage(self, name: str) -> Stage:
@@ -267,6 +274,8 @@ class Plan:
         }
         if self.tail:
             fields.update(tail=self.tail, tail_at=self.tail_at)
+        if self.chain != 1:
+            fields.update(chain=self.chain)
         return PlanKey(json.dumps(fields, separators=(",", ":")), self)
 
 

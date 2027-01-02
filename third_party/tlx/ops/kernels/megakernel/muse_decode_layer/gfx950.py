@@ -22,6 +22,18 @@ class _Weights:
     bf16: bool = False  # BF16 experts (``bf16_experts``), else MXFP4
 
 
+def _launch_shapes(shapes):
+    """``prepare``'s shapes as sorted ``(rows, q)`` pairs: an int ``T`` is the decode width ``(T, 1)``."""
+    pairs = set()
+    for entry in shapes:
+        rows, q = tuple(entry) if isinstance(entry, (tuple, list)) and len(entry) == 2 else (entry, 1)
+        if any(not isinstance(v, int) or isinstance(v, bool) for v in (rows, q)) or (rows, q) not in _runner.SHAPES:
+            raise InvalidInput(f"unsupported gfx950 Muse decode shapes {shapes}: each is a width in {_runner.WIDTHS} "
+                               f"or a (rows, q) pair in {sorted(_runner.SHAPES)}")
+        pairs.add((rows, q))
+    return tuple(sorted(pairs))
+
+
 def _all_columns(t, group):
     """The TP group's slices of a vector, in rank order: rank ``r`` holds columns ``r * len(t) ..``."""
     parts = [torch.empty_like(t) for _ in range(WORLD)]
@@ -127,6 +139,7 @@ class Workspace(_runner.Runner):
                          deadline_s=timeout_s)
         self._op_weights = {}
         self._layer_order = ()
+        self._prepared_shapes = ()
         self._next_layer = 0
         self._prepare_failed = False
 
@@ -173,8 +186,8 @@ class Workspace(_runner.Runner):
                 for idx, weights in layers.items():
                     self.add_layer(idx, weights.packed, full=weights.full, bf16=weights.bf16)
                 self.final_norm_layer = max(layers) if config["final norm in the last layer"] else None
-                for rows in config["decode widths"]:
-                    self.precompile(rows)
+                for rows, q in config["launch shapes"]:
+                    self.precompile(rows, q)
                 self.bind(caches=caches, max_pages=max_pages)
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
@@ -184,6 +197,7 @@ class Workspace(_runner.Runner):
             raise InvalidInput("Muse decode workspace compilation failed\n" + "\n".join(errors))
         self._op_weights = dict(layers)
         self._layer_order = _layer_indices(config)
+        self._prepared_shapes = config["launch shapes"]
         self._prepare_failed = False
 
     def _prepare_config(self, layers, caches, max_pages, shapes, pre_norm_bf16=False):
@@ -194,9 +208,9 @@ class Workspace(_runner.Runner):
         kv = {self._select_kv(*pair) for pair in caches.values()}
         if len(kv) != 1:
             raise InvalidInput("all layers in a Muse decode workspace must use the same KV format")
-        shapes = tuple(shapes)
-        if not shapes or any(not isinstance(rows, int) or rows not in _runner.WIDTHS for rows in shapes):
-            raise InvalidInput(f"unsupported gfx950 Muse decode shapes {shapes}")
+        shapes = _launch_shapes(tuple(shapes))
+        if not shapes:
+            raise InvalidInput("prepare expects at least one launch shape")
         for idx, weights in layers.items():
             if (not isinstance(idx, int) or not 0 <= idx < _runner.LAYER_SLOTS - 1 or not isinstance(weights, _Weights)
                     or weights.packed.qkvg.device != self.device):
@@ -204,18 +218,21 @@ class Workspace(_runner.Runner):
         if pre_norm_bf16 and not layers[max(layers)].bf16:
             raise InvalidInput("pre_norm_bf16 computes the final norm in the last prepared layer, which needs BF16 "
                                "experts")
-        widths = tuple(sorted(set(shapes)))
         order = tuple((idx, layers[idx].full, layers[idx].bf16) for idx in sorted(layers))
         (selected_kv, ) = kv
+        if any(q != 1 for _, q in shapes) and selected_kv != (_runner.FP8, _runner.PAGE_SIZE):
+            raise InvalidInput("gfx950 Muse verify shapes (q = 8) take FP8 E4M3 KV caches in 16-token pages")
         layer, mailbox = _runner._kernels()
         plans = "\n".join(
-            str(layer.layer_plan(full, rows, bf16, layer.served_multi_req(full, rows)).key)
+            str(
+                layer.layer_plan(full, rows, bf16, layer.served_multi_req(full, rows, q), chain=q,
+                                 kv_page=selected_kv[1]).key)
             for full, bf16 in sorted({(full, bf16)
                                       for _, full, bf16 in order})
-            for rows in widths)
+            for rows, q in shapes)
         return {
             "layer order and kinds": order,
-            "decode widths": widths,
+            "launch shapes": shapes,
             "KV format": selected_kv,
             "maximum page-table width": max_pages,
             "sliding window": self.window,
@@ -226,7 +243,8 @@ class Workspace(_runner.Runner):
         }
 
 
-def launch(x, stream, out, new_stream, meta, weights, workspace, layer, *, keep_residual_cols, pre_norm_bf16=False):
+def launch(x, stream, out, new_stream, meta, weights, workspace, layer, *, keep_residual_cols, pre_norm_bf16=False,
+           query_length=1):
     if not isinstance(workspace, Workspace) or workspace.device != x.device:
         raise InvalidInput("tlx.ops.muse_decode_monokernel expects a gfx950 workspace on x's device")
     if workspace._prepare_failed:
@@ -234,14 +252,19 @@ def launch(x, stream, out, new_stream, meta, weights, workspace, layer, *, keep_
     if not isinstance(weights, _Weights) or weights.packed.qkvg.device != x.device:
         raise InvalidInput("tlx.ops.muse_decode_monokernel expects gfx950 weights on x's device")
     rows, _ = x.shape
-    if rows not in _runner.WIDTHS:
-        raise InvalidInput(f"unsupported gfx950 Muse decode width {rows}")
+    q = query_length
+    if (rows, q) not in _runner.SHAPES:
+        raise InvalidInput(f"unsupported gfx950 Muse decode shape: {rows} rows of {q}-token requests")
+    requests = rows // q
     if not isinstance(layer, int) or not 0 <= layer < _runner.LAYER_SLOTS - 1:
         raise InvalidInput("tlx.ops.muse_decode_monokernel expects a gfx950 layer index in [0, 62]")
 
     order = workspace._layer_order
     if not order and _runner._capturing():
         raise InvalidInput("prepare the Muse decode workspace before entering a graph capture")
+    if order and (rows, q) not in workspace._prepared_shapes:
+        raise InvalidInput(f"gfx950 Muse decode launch shape ({rows}, {q}) is not one of the workspace's prepared "
+                           f"launch shapes {list(workspace._prepared_shapes)}")
     if order and layer != order[workspace._next_layer]:
         raise InvalidInput(f"gfx950 Muse decode expected layer {order[workspace._next_layer]}, got {layer}")
     finish_step = not order or workspace._next_layer == len(order) - 1
@@ -274,13 +297,15 @@ def launch(x, stream, out, new_stream, meta, weights, workspace, layer, *, keep_
             or not any(check(slots, dtype, (None, ), aligned=False) for dtype in (torch.int32, torch.int64))
             or not check(pages, torch.int32,
                          (None, None), contiguous=False) or not check(meta["cos_sin"], torch.float32, (None, 64))
-            or len(lengths) < rows or len(slots) < rows or len(pages) < rows):
+            or len(lengths) < requests or len(slots) < rows or len(pages) < requests):
         raise InvalidInput("tlx.ops.muse_decode_monokernel expects request lengths and page tables, and per-row slots")
     if stream.shape[1] != HIDDEN and _runner.mirrors_residual(rows):
         raise InvalidInput(f"tlx.ops.muse_decode_monokernel takes whole residual rows at width {rows}")
     kv = workspace._select_kv(meta["k_cache"], meta["v_cache"])
     if order and kv != workspace.kv:
         raise InvalidInput("gfx950 Muse decode KV format differs from the prepared workspace")
+    if q != 1 and kv != (_runner.FP8, _runner.PAGE_SIZE):
+        raise InvalidInput("gfx950 Muse verify steps take FP8 E4M3 KV caches in 16-token pages")
     if not order:
         workspace.kv = kv
     if out.data_ptr() == x.data_ptr():
@@ -291,13 +316,13 @@ def launch(x, stream, out, new_stream, meta, weights, workspace, layer, *, keep_
             raise InvalidInput("the gfx950 Muse decode weights differ from the prepared layer")
         workspace.add_layer(layer, weights.packed, full=weights.full, bf16=weights.bf16)
         workspace._op_weights[layer] = weights
-    if rows > 1 and pages.stride(0) % 16:
+    if requests > 1 and pages.stride(0) % 16:
         if workspace._tables is None or workspace._tables.shape[-1] < pages.shape[1]:
             raise InvalidInput("prepare the Muse decode workspace with enough pages for the page table")
     residual, activation = workspace.launch(layer, stream, x, seq_lens=lengths, k_cache=meta["k_cache"],
                                             v_cache=meta["v_cache"], page_table=pages, write_slots=slots, rows=rows,
                                             whole_rows=whole_rows, out=new_stream, attn_out=out,
-                                            cos_sin=meta["cos_sin"], final_norm=bool(pre_norm_bf16))
+                                            cos_sin=meta["cos_sin"], final_norm=bool(pre_norm_bf16), query_length=q)
     if finish_step:
         workspace.end_step()
         workspace._next_layer = 0

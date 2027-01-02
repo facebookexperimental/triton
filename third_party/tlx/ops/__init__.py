@@ -1968,10 +1968,12 @@ def muse_decode_monokernel_workspace(device=None, *, group=None, timeout_s=20.0,
     Before graph capture on gfx950, call ``workspace.prepare(layers, caches=..., max_pages=..., shapes=...,
     pre_norm_bf16=False)`` outside capture on every rank. ``layers`` maps layer indices to prepared weights, ``caches``
     maps the same indices to real K/V tensor pairs, ``max_pages`` is the largest request page-table width, and
-    ``shapes`` gives the decode widths to compile. ``pre_norm_bf16=True`` compiles the last prepared layer with the
+    ``shapes`` gives the launch shapes to compile: decode widths T, or ``(T, q)`` pairs for steps of requests of ``q``
+    tokens (``(T, 1)`` is the decode width T; ``(8, 8)`` and ``(16, 8)`` are verify steps of 1 and 2 requests of 8
+    tokens), the only shapes launched after prepare. ``pre_norm_bf16=True`` compiles the last prepared layer with the
     model's final norm (see ``muse_decode_monokernel``): that layer must have BF16 experts, and every call of it must
     pass ``pre_norm_bf16=True``. Every rank must pass the same layer order, layer kinds (attention and experts), cache
-    format, maximum page-table width, decode widths and ``pre_norm_bf16``. The workspace checks agreement before
+    format, maximum page-table width, launch shapes and ``pre_norm_bf16``. The workspace checks agreement before
     compiling and reserves aligned page-table staging for the actual KV specializations. Preparation also checks that
     each compiled grid can fit on an otherwise idle device. Call the prepared layers in increasing index order on each
     rank. The last layer advances the shared mailbox generation. A host validation failure leaves the cursor at the
@@ -2049,7 +2051,8 @@ def muse_decode_monokernel_weights(weights, *, full, consts=None, device=None, g
 
 
 def muse_decode_monokernel(x, stream, weights, workspace, layer, *, positions, seq_lens, cache_loc, page_table, k_cache,
-                           v_cache, cos_sin, out=None, new_stream=None, keep_residual_cols=False, pre_norm_bf16=False):
+                           v_cache, cos_sin, out=None, new_stream=None, keep_residual_cols=False, pre_norm_bf16=False,
+                           query_length=1):
     """Run one Muse Spark Open decode layer with one persistent fused kernel launch per rank per call. Forward only.
 
     The gfx950 wrapper can also enqueue PyTorch operations for metadata staging and the mailbox generation.
@@ -2078,6 +2081,18 @@ def muse_decode_monokernel(x, stream, weights, workspace, layer, *, positions, s
     On gfx950, the launch uses TP8 and supports T in {1, 2, 4, 8, 16} one-token requests. Lengths include the new
     token. Lengths, page tables and cache locations each have one entry per request. K/V caches are contiguous
     (slots, 2, 64).
+    ``query_length``: the tokens of each request in ``x``, a host int as ``paged_attention_decode`` takes it; 1 for a
+    decode step. gfx950 also runs the verify step of speculative decoding (for example DFlash2): ``query_length=8``
+    with T = 8 R for R in {1, 2} requests, rows 8 r .. 8 r + 7 holding request r's consecutive tokens in order. Then
+    ``seq_lens`` and ``page_table`` have one entry per request, ``seq_lens[r]`` counting the request's keys including
+    its 8 rows (row t of request r is at position ``seq_lens[r] - 8 + t``), and ``cache_loc`` has one entry per row.
+    Row t attends the request's cached keys in its window and the request's rows 0 .. t. Verify steps take FP8 E4M3
+    caches in 16-token pages only. Every rank must pass the same ``query_length``. sm100 accepts 1 only.
+    Determinism of verify steps on gfx950: the same inputs give the same bits, eagerly or as a replayed CUDA graph. A
+    request's K / V rows are the same bits alone and batched with another request. On a sliding layer its residual rows
+    and next attention input are the same bits alone and batched too. On a full layer they are not: the layer splits a
+    request's keys 128 ways alone and 64 ways with two requests, so its attention sums in another order. A verify row is
+    close to the decode step (``query_length=1``) of its token, but not guaranteed to give the same bits.
     Sliding layers on gfx950 attend up to 2,047 keys including the current token, matching the reference SGLang
     AITER decode path. Sliding layers on sm100 attend up to 2,048 keys including the current token.
     gfx950 derives positions from the lengths. Set ``keep_residual_cols=True`` on intermediate prepared
@@ -2095,8 +2110,10 @@ def muse_decode_monokernel(x, stream, weights, workspace, layer, *, positions, s
 
     if not isinstance(x, torch.Tensor) or x.dim() != 2:
         raise InvalidInput("tlx.ops.muse_decode_monokernel expects a BF16 (T, H) x")
+    query_length = _normalize_paged_query_length("muse_decode_monokernel", query_length)
     fn, spec = _muse_decode_monokernel_impl(x.device)
-    check_inputs(spec, dtype=x.dtype, T=x.shape[0], H=x.shape[1], world=getattr(workspace, "world", None))
+    check_inputs(spec, dtype=x.dtype, T=x.shape[0], H=x.shape[1], world=getattr(workspace, "world", None),
+                 Q=query_length)
     check_backward(spec, x, stream, out, new_stream)
     if pre_norm_bf16 and not spec.supports_pre_norm_bf16:
         raise UnsupportedOp(f"tlx.ops.muse_decode_monokernel does not support pre_norm_bf16 on {spec.arch}")
@@ -2108,7 +2125,7 @@ def muse_decode_monokernel(x, stream, weights, workspace, layer, *, positions, s
     with torch.cuda.device(x.device):
         if spec.arch == "gfx950":
             return fn(x, stream, out, new_stream, meta, weights, workspace, layer,
-                      keep_residual_cols=keep_residual_cols, pre_norm_bf16=pre_norm_bf16)
+                      keep_residual_cols=keep_residual_cols, pre_norm_bf16=pre_norm_bf16, query_length=query_length)
         if keep_residual_cols:
             raise InvalidInput("tlx.ops.muse_decode_monokernel on sm100 expects whole residual rows")
         fn(x, stream, out, new_stream, meta, weights, workspace, layer)

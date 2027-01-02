@@ -570,8 +570,9 @@ CATALOG: tuple[OpSpec, ...] = (
         variant="persistent_layer_tagged_words",
         impl="triton.tlx.ops.kernels.megakernel.muse_decode_layer.sm100:launch",
         dtypes=_BF16,
-        # The model dimensions and the per-width stage plans of _sm100.plan: T in {1, 2, 4, 8}, H = 8192, 4 ranks.
-        accepts=lambda d: d["T"] in (1, 2, 4, 8) and d["H"] == 8192 and d["world"] == 4,
+        # The model dimensions and the per-width stage plans of _sm100.plan: T in {1, 2, 4, 8}, H = 8192, 4 ranks,
+        # one-token requests.
+        accepts=lambda d: d["T"] in (1, 2, 4, 8) and d["H"] == 8192 and d["world"] == 4 and d.get("Q", 1) == 1,
     ),
     OpSpec(
         op="muse_decode_monokernel",
@@ -579,7 +580,9 @@ CATALOG: tuple[OpSpec, ...] = (
         variant="persistent_layer_tagged_words",
         impl="triton.tlx.ops.kernels.megakernel.muse_decode_layer.gfx950:launch",
         dtypes=_BF16,
-        accepts=lambda d: d["H"] == 8192 and d["world"] == 8 and d["T"] in (1, 2, 4, 8, 16),
+        # Decode steps (Q = 1) of T one-token requests, or verify steps of 1 or 2 requests of 8 tokens.
+        accepts=lambda d: d["H"] == 8192 and d["world"] == 8 and (
+            (d.get("Q", 1) == 1 and d["T"] in (1, 2, 4, 8, 16)) or (d.get("Q", 1) == 8 and d["T"] in (8, 16))),
         supports_pre_norm_bf16=True,
     ),
     OpSpec(

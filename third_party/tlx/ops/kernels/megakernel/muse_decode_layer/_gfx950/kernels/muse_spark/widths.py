@@ -1,14 +1,16 @@
 """The widths a launch takes, and which form each stage takes at each width.
 
-A launch serves ``rows`` one-token requests, ``rows`` one of ``WIDTHS``: a served step pads to one of them. The
-fixed row regions hold ``MAX_ROWS`` rows, whatever the launch's width. A mode that depends only on the width and that
-more than one module must agree on (host and kernel code, or two stages) is one predicate here, and every user calls it
-(a ``constexpr_function`` called from host code returns the plain value). A width form that a BF16 expert layer opts
-out of (:func:`partials_in_rz`, :func:`comb_in_cz` and :func:`row_owner_combine`) takes the expert kind
-(``bf16_experts``) as an argument, so its users still share one definition. Forms that only one module uses (for
-example ``moe_tail._early_terms``, ``moe_tail.unpool_halves`` and the placement tables in ``layer._bases``) stay in
-that module, and so do modes that depend on other layer properties (for example ``layer.served_multi_req``, which
-also depends on the layer kind).
+A launch serves ``rows`` one-token requests, ``rows`` one of ``WIDTHS``: a served step pads to one of them. A verify
+step (speculative decoding) serves 1 or 2 requests of ``VERIFY_Q`` consecutive tokens, ``rows`` one of
+``VERIFY_WIDTHS``; every form below depends on the rows, not on the tokens a request. The fixed row regions hold
+``MAX_ROWS`` rows, whatever the launch's width. A mode that depends only on the width and that more than one module must
+agree on (host and kernel code, or two stages) is one predicate here, and every user calls it (a ``constexpr_function``
+called from host code returns the plain value). A width form that a BF16 expert layer opts out of
+(:func:`partials_in_rz`, :func:`comb_in_cz` and :func:`row_owner_combine`) takes the expert kind (``bf16_experts``) as
+an argument, so its users still share one definition. Forms that only one module uses (for example
+``moe_tail._early_terms``, ``moe_tail.unpool_halves`` and the placement tables in ``layer._bases``) stay in that
+module, and so do modes that depend on other layer properties (for example ``layer.served_multi_req``, which also
+depends on the layer kind).
 
 ===============================  =  =  =  =  ==
 form                             1  2  4  8  16
@@ -31,6 +33,8 @@ import triton
 
 WIDTHS = (1, 2, 4, 8, 16)
 MAX_ROWS = 16
+VERIFY_Q = 8
+VERIFY_WIDTHS = (8, 16)
 
 
 @triton.constexpr_function
