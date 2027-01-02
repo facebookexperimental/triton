@@ -230,6 +230,7 @@ def test_amd_codegen_explicit_flag_values_restored(fresh_knobs):
     except OSError:
         pytest.skip("AMD code-generation library is unavailable")
 
+    # Use non-unit E8M0 scales so LLVM keeps the scaled MFMA.
     source = '''
 declare i32 @llvm.amdgcn.workitem.id.x()
 declare <16 x float> @llvm.amdgcn.mfma.scale.f32.32x32x64.f8f6f4.v8i32.v8i32(
@@ -244,7 +245,7 @@ define amdgpu_kernel void @mfma_kernel(ptr addrspace(1) %a, ptr addrspace(1) %b,
   %seed = call <16 x float> asm sideeffect "", "=a,0"(<16 x float> zeroinitializer)
   %result = call <16 x float> @llvm.amdgcn.mfma.scale.f32.32x32x64.f8f6f4.v8i32.v8i32(
       <8 x i32> %a_value, <8 x i32> %b_value, <16 x float> %seed,
-      i32 0, i32 0, i32 0, i32 127, i32 0, i32 127)
+      i32 0, i32 0, i32 0, i32 126, i32 0, i32 126)
   %committed = call <16 x float> asm sideeffect "", "=a,0"(<16 x float> %result)
   %out_ptr = getelementptr <16 x float>, ptr addrspace(1) %out, i32 %lane
   store <16 x float> %committed, ptr addrspace(1) %out_ptr, align 16
