@@ -88,7 +88,8 @@ def render(lowered: Lowered) -> str:
         parts.append(launch.kernel.render())
         parts.append("")
     w = Writer()
-    with w.block(f"def run({', '.join(prog.signature)}):"):
+    outs_given = [f"{v}_buf" for v in prog.out_args]
+    with w.block(f"def run({', '.join([*prog.signature, *outs_given])}):"):
         tma_values = {v for launch in lowered.launches for v, _ in launch.descriptors.values()}
         for v, src in prog.views.items():
             w(f"{v} = {src}")
@@ -100,8 +101,15 @@ def render(lowered: Lowered) -> str:
             v
             for launch in lowered.launches if isinstance(launch.kernel, ExternalKernel) for v in launch.kernel.outputs
         }
+        for v in prog.out_args:
+            split = prog.row_splits.get(v)
+            if split and v in tma_values:
+                raise NotImplementedError(f"output {v}: a row split needs pointer stores")
+            w(f"{v} = {v}_buf[0]" if split else f"{v} = {v}_buf")
+            if split:
+                w(f"{v}_gap = {v}_buf.stride(0) - {split} * {v}_buf.stride(1)")
         for v in prog.outputs + lowered.scratch:
-            if v not in external:
+            if v not in external and v not in prog.out_args:
                 w(f"{v} = torch.empty({_shape(lowered, v)}, dtype={_TORCH_DTYPE[prog.values[v].dtype]}, device=device)")
         for launch in lowered.launches:
             if isinstance(launch.kernel, ExternalKernel):

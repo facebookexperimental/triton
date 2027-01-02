@@ -2083,6 +2083,101 @@ class TestSm90LayerNormBwd(TestCase):
         self.assertEqual(missing, [])
 
 
+class _FfnGeluSublayer(nn.Module):
+    """``r = x + y; r + gelu(r @ w1.T + b1) @ w2.T + b2``, rounded to bf16; the first GEMM's output is returned."""
+
+    def __init__(self, d=256, h=512, extra=False, swap=False):
+        super().__init__()
+        self.up = nn.Linear(d, h, dtype=torch.bfloat16)
+        self.down = nn.Linear(h, d, dtype=torch.bfloat16)
+        self.extra, self.swap = extra, swap
+
+    def forward(self, x, y):
+        r = y + x if self.swap else x + y
+        h = self.up(r.to(torch.bfloat16))
+        g = F.gelu(h.float()).to(torch.bfloat16)
+        down = self.down(g)
+        out = (down + r if self.swap else r + down).to(torch.bfloat16)
+        return (h, out, g) if self.extra else (h, out)
+
+
+_NEXT_REGION_OP = "torch.ops.tlx.next_region_out.default("
+
+
+@instantiate_parametrized_tests
+@unittest.skipIf(not is_sm90() or not has_tlx(), "requires sm90 and TLX")
+class TestSm90NextRegions(TestCase):
+    """Post-grad regions that run on a pinned TorchTLX Next plan."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        import triton.language.extra.tlx.inductor.registry  # noqa: F401
+
+        torch._dynamo.reset()
+        torch.manual_seed(0)
+
+    @staticmethod
+    def _inputs(shape):
+        x = torch.randn(shape, device=GPU_TYPE)
+        return x, torch.randn(shape, device=GPU_TYPE, dtype=torch.bfloat16)
+
+    def _run(self, fn, *args, enabled=True, mode="allow"):
+        from triton.language.extra.tlx.inductor import tlx_config
+
+        compiled = torch.compile(fn, dynamic=False, options={"triton.tlx_mode": mode, "force_disable_caches": True})
+        with torch.no_grad(), tlx_config.patch(next_regions=enabled):
+            out, codes = run_and_get_code(lambda: compiled(*args))
+            # The second call reuses the plan.
+            again = compiled(*args)
+        for a, b in zip(out, again):
+            self.assertEqual(a, b, rtol=0, atol=0)
+        return out, "\n".join(codes)
+
+    def _assert_matches_eager(self, fn, args, out):
+        with torch.no_grad():
+            for actual, expected in zip(out, fn(*args)):
+                self.assertEqual(actual.shape, expected.shape)
+                self.assertLess(float((actual.double() - expected.double()).norm() / expected.double().norm()), 3e-3)
+
+    @parametrize("shape,swap", [((1365, 24, 256), False), ((1365, 200, 256), False), ((43680, 256), True),
+                                ((100001, 256), False)])
+    def test_matches_eager(self, shape, swap):
+        model = _FfnGeluSublayer(swap=swap).to(GPU_TYPE)
+        args = self._inputs(shape)
+        out, code = self._run(model, *args)
+        self.assertEqual(code.count(_NEXT_REGION_OP), 1)
+        self._assert_matches_eager(model, args, out)
+
+    def test_output_lands_in_the_concatenation(self):
+        models = [_FfnGeluSublayer().to(GPU_TYPE) for _ in range(2)]
+        args = [t for _ in models for t in self._inputs((1365, 40, 256))]
+
+        def fn(x0, y0, x1, y1):
+            (h0, a), (h1, b) = models[0](x0, y0), models[1](x1, y1)
+            return h0, h1, torch.cat([a, b], 1)
+
+        out, code = self._run(fn, *args)
+        self.assertEqual(code.count(_NEXT_REGION_OP), 2)
+        # The kernels write the slices of the result: nothing is left for Inductor to copy.
+        self.assertIn("# alias", code)
+        self.assertNotIn("def triton_poi", code)
+        self._assert_matches_eager(fn, args, out)
+
+    @parametrize("kwargs,shape,enabled,mode", [
+        ({"extra": True}, (43680, 256), True, "allow"),
+        ({"d": 128}, (43680, 128), True, "allow"),
+        ({}, (31999, 256), True, "allow"),
+        ({}, (43680, 256), False, "allow"),
+        ({}, (43680, 256), True, None),
+    ])
+    def test_stays_stock(self, kwargs, shape, enabled, mode):
+        model = _FfnGeluSublayer(**kwargs).to(GPU_TYPE)
+        args = self._inputs(shape)
+        out, code = self._run(model, *args, enabled=enabled, mode=mode)
+        self.assertNotIn("next_region", code)
+        self._assert_matches_eager(model, args, out)
+
+
 class _StackedGeluBmm(nn.Module):
     """The batch-linear form: per-sequence linear + GELU, stacked into one bmm."""
 

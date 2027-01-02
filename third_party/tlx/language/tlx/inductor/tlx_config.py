@@ -44,6 +44,9 @@ conv1d_to_mm: bool = os.environ.get("TORCHINDUCTOR_TLX_CONV1D_TO_MM", "1") == "1
 # dgrads in it into one TLX template kernel (see layernorm_bwd._plan). Only under tlx_mode.
 layernorm_bwd: bool = os.environ.get("TORCHINDUCTOR_TLX_LAYERNORM_BWD", "1") == "1"
 
+# On sm90, run regions that match a pinned TorchTLX Next plan on it (see next_regions). Only under tlx_mode.
+next_regions: bool = os.environ.get("TORCHINDUCTOR_TLX_NEXT_REGIONS", "0") == "1"
+
 # Rewrite cat([gelu(h_i)]) as gelu(cat([h_i])) so a stacked bmm operand runs one GELU
 # per element (see stacked_gelu). Only under tlx_mode.
 stacked_gelu: bool = os.environ.get("TORCHINDUCTOR_TLX_STACKED_GELU", "1") == "1"
