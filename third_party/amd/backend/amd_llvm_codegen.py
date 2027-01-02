@@ -19,7 +19,7 @@ from triton import knobs
 from triton._C.libtriton import amd, llvm
 
 # Bump for local AMD LLVM changes that affect generated kernels.
-_AMD_CODEGEN_CACHE_VERSION = 12
+_AMD_CODEGEN_CACHE_VERSION = 13
 
 
 def get_amd_codegen_path() -> str:
@@ -245,8 +245,8 @@ def compile_amdgpu(src: str, triple: str, processor: str, features: str, *, flag
 def optimize_amdgpu(src: str, triple: str, processor: str, *, flags: list[str], enable_fp_fusion: bool,
                     extern_libs: list[str], kernel_attributes, disable_optimization: bool, disabled_passes: str,
                     disable_slp_vectorizer: bool, disable_vector_combine: bool, enable_address_sanitizer: bool,
-                    expert_scheduling_mode: bool, anchor_lds_bases: bool, mfma_schedule: bool, triton_version: str, dump_ir: bool,
-                    enable_timing: bool) -> str:
+                    expert_scheduling_mode: bool, anchor_lds_bases: bool, mfma_schedule: bool, triton_version: str,
+                    dump_ir: bool, enable_timing: bool) -> str:
     """Run every LLVM step before code generation on the AMD LLVM.
 
     `src` is the core LLVM's MLIR translation. The AMD code generator sets the
