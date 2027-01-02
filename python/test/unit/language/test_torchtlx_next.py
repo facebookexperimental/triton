@@ -19,7 +19,7 @@ try:
     from triton.language.extra.tlx.inductor.torchtlx_next import (api, compose, configs, default_configs, inductor,
                                                                   partition, rewrite, semantic, strategy, tiling)
     from triton.language.extra.tlx.inductor.torchtlx_next.lower import (GemmConfig, RowConfig, Strategy, _axis_groups,
-                                                                        lower, region)
+                                                                        epilogue_riders, lower, region)
     from triton.language.extra.tlx.inductor.torchtlx_next.emit import render
     from triton.language.extra.tlx.inductor.torchtlx_next.schedule import Channel, Task, Writer
     from triton.language.extra.tlx.inductor.torchtlx_next.storage import Buffer, Space
@@ -594,6 +594,49 @@ class TestRowEpilogue(unittest.TestCase):
         self.assertTrue(any(c2.strategy.configs[c.out].row_epilogue for c2 in strategy.candidates(prog, per_unit=200)))
 
 
+def bias_grad_and_linear(dy, r, w):
+    # A linear's dX with the bias grad and a row-scaled column sum (LayerNorm's dgamma shape) of the same dY.
+    g = aten._to_copy.default(dy, dtype=torch.bfloat16)
+    db = aten.view.default(aten.sum.dim_IntList(g, [0], True, dtype=torch.float32), [g.shape[1]])
+    dgamma = aten.sum.dim_IntList(aten.mul.Tensor(dy, r), [0])
+    return aten.mm.default(g, w), aten._to_copy.default(db, dtype=torch.bfloat16), dgamma
+
+
+def gelu_grad_gemm(g, w, h):
+    # FFN backward's dX GEMM with the erf GELU derivative in its epilogue.
+    hf = aten._to_copy.default(h, dtype=torch.float32)
+    erf1 = aten.add.Tensor(aten.erf.default(aten.mul.Tensor(hf, 0.7071067811865476)), 1)
+    bump = aten.mul.Tensor(hf, aten.exp.default(aten.mul.Tensor(aten.mul.Tensor(hf, hf), -0.5)))
+    slope = aten.add.Tensor(aten.mul.Tensor(erf1, 0.5), aten.mul.Tensor(bump, 0.3989422804014327))
+    dgelu = aten._to_copy.default(aten.mm.default(g, w), dtype=torch.float32)
+    return aten._to_copy.default(aten.mul.Tensor(dgelu, slope), dtype=torch.bfloat16)
+
+
+def gelu_grad_and_dw(g, w, h):
+    # The dgelu GEMM (GELU' epilogue) and dW = g^T GELU(h): GELU(h) reuses the epilogue's erf(h).
+    hf = aten._to_copy.default(h, dtype=torch.float32)
+    erf1 = aten.add.Tensor(aten.erf.default(aten.mul.Tensor(hf, 0.7071067811865476)), 1)
+    gelu = aten._to_copy.default(aten.mul.Tensor(aten.mul.Tensor(hf, 0.5), erf1), dtype=torch.bfloat16)
+    dgelu = aten._to_copy.default(aten.mm.default(g, w), dtype=torch.float32)
+    dh = aten._to_copy.default(aten.mul.Tensor(dgelu, aten.mul.Tensor(erf1, 0.5)), dtype=torch.bfloat16)
+    return dh, aten.mm.default(aten.t.default(g), gelu)
+
+
+def _gelu_dw_inputs(m=256, k=128, n=256, device="cpu"):
+    g = torch.Generator().manual_seed(8)
+    return tuple(
+        t.to(device)
+        for t in (torch.randn(m, k, generator=g).bfloat16(), (torch.randn(k, n, generator=g) * k**-0.5).bfloat16(),
+                  torch.randn(m, n, generator=g).bfloat16()))
+
+
+def _bias_grad_inputs(m, n=256, k=128, device="cpu"):
+    g = torch.Generator().manual_seed(5)
+    return tuple(
+        t.to(device) for t in (torch.randn(m, n, generator=g), torch.randn(m, 1, generator=g),
+                               (torch.randn(n, k, generator=g) * n**-0.5).bfloat16()))
+
+
 @unittest.skipUnless(HAS_NEXT, _WHY)
 class TestSplitK(unittest.TestCase):
 
@@ -693,6 +736,39 @@ class TestSplitK(unittest.TestCase):
             producer.partition.check(dataclasses.replace(producer, workspaces={}), consumer)
         with self.assertRaisesRegex(ValueError, "does not realize"):
             producer.partition.check(producer, dataclasses.replace(consumer, combines=()))
+
+    def test_operand_rides_the_epilogue_that_shares_its_maps(self):
+        prog = rewrite.canonicalize(semantic.trace(gelu_grad_and_dw, _gelu_dw_inputs()))
+        dgelu, dw = prog.contracts()
+        (gelu, ) = epilogue_riders(prog, dgelu.out)
+        self.assertEqual(dw.rhs, gelu)
+        cfg = GemmConfig(128, 128, 64, 3, epi_slices=2)
+        # The dgelu epilogue stores GELU(h) beside dh: no row kernel runs before it.
+        first = lower(prog, Strategy({dgelu.out: cfg, dw.out: cfg})).launches[0]
+        self.assertNotIn("ROWS", first.kernel.constexprs)
+        self.assertIn(f"{gelu}_desc", first.descriptors)
+        # A split-K dgelu stores only partials: GELU(h) falls back to a row kernel.
+        split = GemmConfig(128, 128, 64, 3, mainloop="tlx_ops_collab", split_k=2, prefetch_epilogue=False)
+        self.assertIn("ROWS", lower(prog, Strategy({dgelu.out: split, dw.out: cfg})).launches[0].kernel.constexprs)
+
+    def test_column_sums_lower_as_partitioned_partials(self):
+        prog = rewrite.canonicalize(semantic.trace(bias_grad_and_linear, _bias_grad_inputs(m=4096)))
+        (c, ) = prog.contracts()
+        cols, combine = lower(prog, Strategy({c.out: GemmConfig(128, 128, 64, 3)})).launches[:2]
+        # 64 parts of 64 rows x 2 column blocks of 128; the GEMM operand is stored by the partitioned kernel.
+        self.assertEqual((cols.grid, combine.grid), ((64, 2), (2, )))
+        self.assertEqual(cols.partition.combine_kernel, combine.kernel.name)
+        self.assertEqual(len(combine.combines), 2)
+        self.assertIn(c.lhs, [a for a in cols.args if a in prog.values])
+        # Rows accumulate elementwise; each part reduces them once, after its walk.
+        self.assertEqual(cols.kernel.body.text().count("axis=0"), 2)
+        self.assertIn("for q in tl.static_range(64):", combine.kernel.body.text())
+        # Parts take whole [64, 128] tiles: 384 rows split into 2 parts of 3 tiles.
+        prog = rewrite.canonicalize(semantic.trace(bias_grad_and_linear, _bias_grad_inputs(m=384)))
+        (c, ) = prog.contracts()
+        first = lower(prog, Strategy({c.out: GemmConfig(64, 128, 64, 3)})).launches[0]
+        self.assertEqual((first.grid, first.partition.parts), ((2, 2), 2))
+        self.assertIn("for it in range(3):", first.kernel.body.text())
 
     def test_row_realization_is_governed_by_configs(self):
         g = torch.Generator().manual_seed(3)
@@ -799,8 +875,30 @@ def swiglu_down(x, w_gate, w_up, w_down):
     return aten.mm.default(aten.mul.Tensor(aten.silu.default(gate), up), aten.t.default(w_down))
 
 
+def three_linear_sum(r, x1, x2, x3, w1, w2, w3):
+    """bf16(r + x1 @ w1^T + x2 @ w2^T + x3 @ w3^T), each product rounded to bf16 (a QKV input-gradient sum)."""
+    g = r
+    for x, w in ((x1, w1), (x2, w2), (x3, w3)):
+        g = aten.add.Tensor(g, aten._to_copy.default(aten.mm.default(x, aten.t.default(w)), dtype=torch.float32))
+    return aten._to_copy.default(g, dtype=torch.bfloat16)
+
+
+def _sum_inputs(m=256, k=128, n=256, device="cpu"):
+    g = torch.Generator().manual_seed(7)
+    xs = [torch.randn(m, k, generator=g).bfloat16() for _ in range(3)]
+    ws = [(torch.randn(n, k, generator=g) * k**-0.5).bfloat16() for _ in range(3)]
+    return [t.to(device) for t in (torch.randn(m, n, generator=g), *xs, *ws)]
+
+
 @unittest.skipUnless(HAS_NEXT, _WHY)
 class TestTwoProducers(unittest.TestCase):
+
+    def test_sum_of_contractions_runs_in_one_row_kernel(self):
+        prog = rewrite.canonicalize(semantic.trace(three_linear_sum, _sum_inputs()))
+        low = lower(prog, Strategy({c.out: GemmConfig(128, 128, 64, 3) for c in prog.contracts()}))
+        # Each GEMM stores its bf16 product; the fp32 running sums wait for one row kernel after the last GEMM.
+        self.assertEqual(["ROWS" in x.kernel.constexprs for x in low.launches], [False, False, False, True])
+        self.assertEqual([low.program.values[v].dtype for v in low.scratch], [torch.bfloat16] * 3)
 
     def test_swiglu_lowers_through_a_row_kernel_and_cannot_stream(self):
         g = torch.Generator().manual_seed(6)
@@ -1691,6 +1789,50 @@ class TestBlackwell(unittest.TestCase):
         traced, uncentered = self._rewrite_ratios(linear_layernorm_linear_layernorm, xs, rewrite.uncenter_second_moment)
         self.assertGreater(traced, 1.0)
         self.assertAlmostEqual(traced, uncentered, delta=0.05 * traced)
+
+    def test_eight_warp_epilogue_matches_four_bitwise(self):
+        g = torch.Generator().manual_seed(11)
+        xs = tuple(t.bfloat16().cuda()
+                   for t in (torch.randn(256, 256, generator=g), torch.randn(256, 512, generator=g) * 256**-0.5,
+                             torch.randn(256, 512, generator=g)))
+        prog = rewrite.canonicalize(semantic.trace(gelu_grad_gemm, xs))
+        (c, ) = prog.contracts()
+        for mainloop in ("own", "tlx_ops_collab"):
+            outs = []
+            for warps in (4, 8):
+                plan = api.build(prog,
+                                 Strategy({c.out: GemmConfig(128, 128, 64, 3, mainloop=mainloop, epi_warps=warps)}))
+                self.assertEqual(plan.lowered.launches[-1].kernel.num_warps, warps)
+                outs.append(plan(*xs))
+            ratio, why = api.check_outputs(outs[1], gelu_grad_gemm(*xs), api.output_tolerances(prog))
+            self.assertLessEqual(ratio, 1.0, f"{mainloop}: {why}")
+            torch.testing.assert_close(outs[0], outs[1], atol=0, rtol=0)
+
+    def test_partitioned_column_sums(self):
+        # 192 rows take no whole-tile partition: the row-kernel fallback.
+        for m in (4096, 384, 192):
+            inputs = _bias_grad_inputs(m, device="cuda")
+            prog = rewrite.canonicalize(semantic.trace(bias_grad_and_linear, inputs))
+            (c, ) = prog.contracts()
+            refs, tols = bias_grad_and_linear(*inputs), api.output_tolerances(prog)
+            ratio, why = api.check_outputs(
+                api.build(prog, Strategy({c.out: GemmConfig(64, 128, 64, 3)}))(*inputs), refs, tols)
+            self.assertLessEqual(ratio, 1.0, f"m={m}: {why}")
+
+    def test_operand_riding_an_epilogue(self):
+        inputs = _gelu_dw_inputs(device="cuda")
+        prog = rewrite.canonicalize(semantic.trace(gelu_grad_and_dw, inputs))
+        refs, tols = gelu_grad_and_dw(*inputs), api.output_tolerances(prog)
+        for ml in ("own", "tlx_ops_collab"):
+            s = Strategy({c.out: GemmConfig(128, 128, 64, 3, epi_slices=2, mainloop=ml) for c in prog.contracts()})
+            ratio, why = api.check_outputs(api.build(prog, s)(*inputs), refs, tols)
+            self.assertLessEqual(ratio, 1.0, f"{ml}: {why}")
+
+    def test_sum_of_contractions(self):
+        inputs = _sum_inputs(device="cuda")
+        prog = rewrite.canonicalize(semantic.trace(three_linear_sum, inputs))
+        out = api.build(prog, Strategy({c.out: GemmConfig(128, 128, 64, 3) for c in prog.contracts()}))(*inputs)
+        torch.testing.assert_close(out.float(), _reference(three_linear_sum, inputs).float(), atol=2e-2, rtol=2e-2)
 
     def test_split_k_then_layernorm(self):
         inputs = _ln_inputs(m=256, k=1024, h=256, n=384, device="cuda")

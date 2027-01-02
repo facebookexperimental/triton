@@ -9,7 +9,7 @@ import math
 
 from ...hw.resources import BLACKWELL_LIMITS, DeviceLimits
 from .lower import (SCALE_TMEM_COLUMNS, GemmConfig, num_sms, _check_recipe, Launch, Lowered, RowConfig, Strategy,
-                    _prefetchable, _tma_storable, deferred, lower, region, region_sinks)
+                    _prefetchable, _tma_storable, deferred, epilogue_riders, lower, region, region_sinks)
 from .configs import Configs, CostModel, Mainloop, Residency
 from .default_configs import DEFAULT
 from .rewrite import Guarantee, Numerics, approx_transcendentals, commute_row_scale, uncenter_second_moment
@@ -120,11 +120,12 @@ def _single_configs(prog: Program, c, limits: DeviceLimits, configs: Configs = D
     tp, st, sp, dp = configs.tiling, configs.storage, configs.scheduling, configs.decomposition
     tmem = limits.tmem_columns or 0
     r = axis_roles(prog, c)
-    # Double-buffered [BM, SW] SMEM tiles: one per TMA-stored output, one per prefetched input.
+    # Double-buffered [BM, SW] SMEM tiles: one per TMA-stored output (riders included), one per prefetched input.
     try:
-        pre = len(_prefetchable(prog, region(prog, c.out), r))
+        pre = len(_prefetchable(prog, region(prog, c.out, riders=True), r))
     except NotImplementedError:
         return []
+    rides = len(epilogue_riders(prog, c.out))
     m, n = prog.axes[r.m], prog.axes[r.n]
     # Block-scaled contractions run on tlx.ops' MXFP8 roles only: 128-row tiles, 1-byte data plus scale atoms,
     # and M may be ragged.
@@ -153,25 +154,26 @@ def _single_configs(prog: Program, c, limits: DeviceLimits, configs: Configs = D
                     continue
                 single_wave = -(-(-(-m // bm)) // nc) * nc * (n // bn) <= num_sms()
                 # One tile per CTA lets the output staging alias the dead A ring (tlx_ops only; 16-bit A only).
-                aliased = mainloop.startswith("tlx_ops") and single_wave and pre == 0 and bk == bn // slices and \
+                aliased = mainloop.startswith("tlx_ops") and single_wave and pre == rides == 0 and bk == bn // slices and \
                     not scaled
-                epi = 0 if aliased else (1 + pre) * 2 * bm * (bn // slices) * 2
+                epi = 0 if aliased else (1 + rides + pre) * 2 * bm * (bn // slices) * 2
                 slot = (bm * bk + bk * bn // nc) * eb + (_scale_slot_bytes(bm, bn, bk) if scaled else 0)
                 stages = fit(epi, slot)
                 if not stages:
                     continue
-                for group_m, maxnreg, store, ew in itertools.product(sp.group_m, sp.maxnreg, sp.epilogue_store,
-                                                                     sp.scaled_epilogue_warps if scaled else (4, )):
+                for group_m, maxnreg, store, warps in itertools.product(
+                        sp.group_m, sp.maxnreg, sp.epilogue_store,
+                        sp.scaled_epilogue_warps if scaled else sp.epilogue_warps):
                     stg = stages
                     if store == "desc" and not aliased:
                         # No staging ring, but the compiler stages each descriptor store through one [BM, SW] tile.
-                        stg = fit((pre * 2 + 1) * bm * (bn // slices) * 2, slot)
+                        stg = fit((pre * 2 + 1 + rides) * bm * (bn // slices) * 2, slot)
                         if not stg:
                             continue
                     out.append(
                         GemmConfig(bm, bn, bk, stg, 1, acc_buffers, slices, mainloop=mainloop, num_ctas=nc,
                                    group_m=group_m, producers=prods, maxnreg=maxnreg, epilogue_store=store,
-                                   epi_warps=ew))
+                                   epi_warps=warps))
     # Where the tile covers the row, a full-row reduction can complete in the epilogue instead of a row kernel.
     # Its epilogue stores more [m, n] sinks (each double-buffered) and prefetches nothing.
     row = dp.row_epilogue and deferred(prog, c.out, full_row=True) != deferred(prog, c.out)
@@ -203,16 +205,23 @@ def _single_configs(prog: Program, c, limits: DeviceLimits, configs: Configs = D
     # Too few output tiles for the SMs: partition K too (tlx.ops' SPLIT_K roles); the next row kernel combines.
     k_ext = prog.axes[r.k]
     base_ml, base_store, base_nreg, base_group = sp.split_k_base
+    # A split-K epilogue only stores partials: the fewest epilogue warps.
     base = [
         cfg for cfg in out if cfg.mainloop == base_ml.value and cfg.num_ctas == 1 and not cfg.row_epilogue
         and cfg.epilogue_store == base_store and cfg.maxnreg == base_nreg and cfg.group_m == base_group
+        and cfg.epi_warps == min(sp.epilogue_warps)
     ]
     for cfg in base:
         tiles = -(-m // cfg.block_m) * (n // cfg.block_n)
+        # The partial epilogue aliases nothing: its fp32 slice stores take compiler scratch beside the ring.
+        slot = (cfg.block_m * cfg.block_k + cfg.block_k * cfg.block_n) * 2
+        stages = min(cfg.stages, fit(cfg.block_m * (cfg.block_n // cfg.epi_slices) * 4, slot))
+        if not stages:
+            continue
         for splits in dp.split_k:
             if tiles < num_sms() and (k_ext // cfg.block_k) % splits == 0 and \
                     tiles * splits <= dp.split_k_max_items_per_sm * num_sms():
-                out.append(dataclasses.replace(cfg, split_k=splits, prefetch_epilogue=False))
+                out.append(dataclasses.replace(cfg, split_k=splits, prefetch_epilogue=False, stages=stages))
     # Appended last so the earlier options keep their positions.
     if row:
         for rc in range(2, dp.row_cluster_max_ctas + 1):
