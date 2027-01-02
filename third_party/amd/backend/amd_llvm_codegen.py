@@ -19,7 +19,7 @@ from triton import knobs
 from triton._C.libtriton import amd, llvm
 
 # Bump for local AMD LLVM changes that affect generated kernels.
-_AMD_CODEGEN_CACHE_VERSION = 10
+_AMD_CODEGEN_CACHE_VERSION = 11
 
 
 def get_amd_codegen_path() -> str:
