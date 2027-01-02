@@ -169,7 +169,7 @@ def test_amd_codegen_revision_invalidates_backend_hash(fresh_knobs, monkeypatch)
     assert first_hash != second_hash
 
 
-def test_amd_codegen_inlines_functions_from_bitcode(fresh_knobs, monkeypatch):
+def test_amd_codegen_inlines_functions_from_llir(fresh_knobs, monkeypatch):
     from triton.backends.amd import compiler
 
     source = '''
@@ -187,21 +187,21 @@ define amdgpu_kernel void @inline_kernel(ptr addrspace(1) %out, i32 %value) {
 }
 '''
     library = compiler._load_amd_codegen(compiler.get_amd_codegen_path())
-    compile_bitcode = library.triton_amdgpu_compile
+    compile_llir = library.triton_amdgpu_compile
     inputs = []
 
-    def check_bitcode(bitcode, size, *args):
-        inputs.append(bitcode)
-        assert bitcode.startswith(b"BC\xc0\xde")
-        assert b"\x00" in bitcode
-        assert size == len(bitcode)
-        return compile_bitcode(bitcode, size, *args)
+    # make_llir prints its output with the AMD LLVM, so make_amdgcn hands the
+    # text straight back to it; the core LLVM must not re-parse it.
+    def check_llir(llir, size, *args):
+        inputs.append(llir)
+        assert size == len(llir)
+        return compile_llir(llir, size, *args)
 
-    monkeypatch.setattr(library, "triton_amdgpu_compile", check_bitcode)
+    monkeypatch.setattr(library, "triton_amdgpu_compile", check_llir)
     backend = compiler.HIPBackend(GPUTarget("hip", "gfx942", 64))
     assembly = backend.make_amdgcn(source, {}, compiler.HIPOptions(arch="gfx942"))
 
-    assert len(inputs) == 1
+    assert inputs == [source.encode()]
     assert "inline_kernel:" in assembly
     assert "s_endpgm" in assembly
     assert "helper:" not in assembly
@@ -278,7 +278,7 @@ def test_amd_codegen_reports_invalid_llvm_ir(fresh_knobs):
 
     source = "define amdgpu_kernel void @invalid_kernel() { invalid }"
     backend = compiler.HIPBackend(GPUTarget("hip", "gfx942", 64))
-    with pytest.raises(RuntimeError, match="failed to parse LLVM IR"):
+    with pytest.raises(RuntimeError, match="triton-amd-codegen:1:.*error"):
         backend.make_amdgcn(source, {}, compiler.HIPOptions(arch="gfx942"))
 
 

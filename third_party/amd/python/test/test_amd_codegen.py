@@ -105,6 +105,104 @@ def test_strict_target_triple():
     assert compiler.amd.has_architected_sgprs("gfx1250-strict")
 
 
+def _optimize(source, arch, **overrides):
+    options = dict(flags=[], enable_fp_fusion=False, extern_libs=[], kernel_attributes=(), disable_optimization=False,
+                   disabled_passes="", disable_slp_vectorizer=False, disable_vector_combine=True,
+                   enable_address_sanitizer=False, expert_scheduling_mode=False, anchor_lds_bases=False, mfma_schedule=False,
+                   triton_version="", dump_ir=False, enable_timing=False)
+    options.update(overrides)
+    return compiler.optimize_amdgpu(source, compiler.amd.get_target_triple(arch), arch, **options)
+
+
+def _optimize_source(arch):
+    return f'''
+target triple = "{compiler.amd.get_target_triple(arch)}"
+
+declare float @__ocml_exp2_f32(float)
+
+define amdgpu_kernel void @optimize_kernel(ptr addrspace(1) %out, float %a) {{
+  %slot = alloca float, align 4, addrspace(5)
+  store float %a, ptr addrspace(5) %slot
+  %value = load float, ptr addrspace(5) %slot
+  %exp = call float @__ocml_exp2_f32(float %value)
+  store float %exp, ptr addrspace(1) %out
+  ret void
+}}
+'''
+
+
+def test_optimize_runs_llvm_steps_in_amd_codegen():
+    arch = "gfx1250"
+    llir = _optimize(_optimize_source(arch), arch, extern_libs=[compiler.get_amd_bitcode_path("ocml")],
+                     kernel_attributes=(("triton-test-attr", "enabled"), ("triton-bare-attr", "")),
+                     expert_scheduling_mode=True, triton_version="test-version")
+
+    # The AMD LLVM sets the data layout, links ocml and runs O3 (SROA removes
+    # the alloca, the inliner the linked ocml definition).
+    assert "target datalayout" in llir
+    assert "alloca" not in llir
+    assert "__ocml_exp2_f32" not in llir
+    assert '"triton-test-attr"="enabled"' in llir
+    assert '"triton-bare-attr"' in llir
+    assert '"triton-bare-attr"=' not in llir
+    assert '"amdgpu-expert-scheduling-mode"="true"' in llir
+    # gfx1250 has architected SGPRs, so the workgroup-id attributes go.
+    assert "amdgpu-no-workgroup-id-x" not in llir
+    assert "Triton version test-version" in llir
+    assert compiler.get_amd_codegen_revision() in llir
+
+
+def test_optimize_honors_disable_optimization():
+    arch = "gfx950"
+    llir = _optimize(_optimize_source(arch), arch, disable_optimization=True)
+
+    assert "target datalayout" in llir
+    assert "alloca" in llir
+
+
+def test_optimize_applies_context_library_options():
+    # This LLVM reads loop-unroll options from the LLVMContext, not cl::opt,
+    # so unroll-count only takes effect if the library sets it there.
+    arch = "gfx950"
+    source = f'''
+target triple = "{compiler.amd.get_target_triple(arch)}"
+
+define amdgpu_kernel void @unroll_kernel(ptr addrspace(1) %out, ptr addrspace(1) %in) {{
+entry:
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+  %acc = phi float [ 0.0, %entry ], [ %sum, %loop ]
+  %ptr = getelementptr float, ptr addrspace(1) %in, i32 %i
+  %value = load float, ptr addrspace(1) %ptr
+  %sum = fadd float %acc, %value
+  %next = add i32 %i, 1
+  %done = icmp eq i32 %next, 8
+  br i1 %done, label %exit, label %loop
+
+exit:
+  store float %sum, ptr addrspace(1) %out
+  ret void
+}}
+'''
+    unrolled = _optimize(source, arch)
+    unrolled_by_two = _optimize(source, arch, flags=["unroll-count=2"])
+
+    assert "br i1" not in unrolled
+    assert "br i1" in unrolled_by_two
+    assert unrolled_by_two.count("load float") == 2
+
+
+def test_link_reports_lld_error_details(tmp_path):
+    with pytest.raises(RuntimeError) as exc_info:
+        compiler.link_amdgpu(str(tmp_path / "missing.o"), str(tmp_path / "out.hsaco"))
+
+    error_msg = str(exc_info.value)
+    assert "LLD failed to link" in error_msg
+    assert error_msg.split("because ")[-1].strip()
+
+
 def test_named_barrier_address_space():
     arch = "gfx1250"
     triple = compiler.amd.get_target_triple(arch)
